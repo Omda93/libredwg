@@ -1,0 +1,80 @@
+name: QS CORE exe
+
+# Builds QS_CORE.exe on Windows (same steps as QS_CORE_src\BUILD_EXE.bat) and publishes the zip as a
+# pre-release. Runs only for this branch and only when the QS CORE sources change.
+on:
+  push:
+    branches:
+      - claude/autocad-layers-professional-ui-6tpwkv
+    paths:
+      - "QS_CORE_src/**"
+      - ".github/workflows/qs-core-exe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qs-core-exe
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: QS_CORE_src
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+
+      - name: Install packages (versions of requirements-runtime.txt)
+        run: |
+          python -m pip install --disable-pip-version-check -q --upgrade pip
+          python -m pip install --disable-pip-version-check -q "pyinstaller>=6.10" pytest "pymupdf>=1.24,<1.27"
+          python -m pip install --disable-pip-version-check -q -r QS_AI_Takeoff\requirements-runtime.txt
+
+      - name: Tests
+        working-directory: QS_CORE_src/QS_AI_Takeoff
+        run: python -m pytest tests -q
+
+      - name: Build QS_CORE.exe
+        run: python -m PyInstaller --noconfirm --clean --log-level WARN QS_CORE.spec
+
+      - name: Check the build
+        run: |
+          $d = "dist\QS_CORE"
+          foreach ($f in @("QS_CORE.exe", "_internal", "app\dwg_measure_extractor_v6.py", "app\qs_runsafe.py",
+                           "app\qs_xlsx_fast.py", "app\QS_AI_Takeoff\main.py", "VERSION.txt")) {
+            if (-not (Test-Path (Join-Path $d $f))) { throw "missing in the build: $f" }
+          }
+          (Get-Item "$d\QS_CORE.exe").VersionInfo | Format-List FileVersion, ProductName, FileDescription
+          Get-Content "$d\VERSION.txt"
+
+      - name: Zip
+        id: zip
+        run: |
+          $ver = (Get-Content "dist\QS_CORE\VERSION.txt").Trim()
+          $zip = "dist\QS_CORE_v${ver}_win64.zip"
+          Compress-Archive -Path "dist\QS_CORE" -DestinationPath $zip -CompressionLevel Optimal
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          Get-Item $zip | Format-List Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QS_CORE_win64
+          path: QS_CORE_src/${{ steps.zip.outputs.zip }}
+
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "qs-core-v${{ steps.zip.outputs.ver }}-build${{ github.run_number }}"
+          gh release create $tag "${{ steps.zip.outputs.zip }}" --target $env:GITHUB_SHA --prerelease `
+            --title "QS CORE v${{ steps.zip.outputs.ver }} (Windows exe, build ${{ github.run_number }})" `
+            --notes "QS_CORE.exe built from $env:GITHUB_SHA. Unzip and keep QS_CORE.exe with its _internal and app folders."
