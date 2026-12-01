@@ -25,7 +25,7 @@ from openpyxl.formatting.rule import CellIsRule, DataBarRule, FormulaRule
 from openpyxl.worksheet.datavalidation import DataValidation
 try:
     from openpyxl.drawing.image import Image as XLImage
-    from PIL import Image as _PILImage          # Pillow is required for images in Excel
+    from PIL import Image as _PILImage  # noqa: F401  Pillow is required for images in Excel
     HAVE_PIL = True
 except Exception:
     XLImage = None
@@ -904,7 +904,6 @@ def legend_crops(page, info, rules, zoom=1.2):
         if len(known) < 2:
             continue
         ns = [k[0] for k in known]
-        ys = [k[1] for k in known]
         for n in range(min(ns), max(ns) + 1):
             if n in ns:
                 continue
@@ -1669,7 +1668,6 @@ def mark_reviewed(e, value=True):
 
 
 def add_manual(res, kind, tag, room, x, y):
-    n = sum(1 for e in res["elements"] if e.get("added")) + 1
     e = dict(kind=kind, tag=str(tag), code=None, x=float(x), y=float(y), flags=[], room=room, attached=None,
              id="NEW", added=True, include=True)
     res["elements"].append(e)
@@ -2699,7 +2697,7 @@ def export_results(results, out_xlsx, cfg=None, log=print, lines=None):
                 basic = emergency_export(results, out_xlsx)
                 L(f"[SAFE EXPORT] the full workbook could not be built, a basic Excel with all items was written: {basic}")
                 err += f"\n\nA basic Excel with ALL your items was saved instead:\n{basic}"
-            except Exception as ex3:
+            except Exception:
                 lines.append(traceback.format_exc())
     if saved:
         L(f"Saved: {saved}")
@@ -2983,17 +2981,105 @@ def build_shell(root, app_title, subtitle):
 # ----------------------------------------------------------------------------
 # Review window - preview every drawing, correct / add / remove items BEFORE exporting
 # ----------------------------------------------------------------------------
-def open_review_window(root, T, F, results, export_cb, start_index=0, session=None):
+def open_review_window(root, T, F, results, export_cb, start_index=0, session=None, parent=None, on_close=None):
+    """Preview every drawing and correct it before export.
+
+    parent=None: its own window (stand-alone app). parent=<frame>: built INSIDE that frame (QS CORE PDF Tools page -
+    no window inside a window); its keys then work only while the mouse / focus is on it, and on_close() is called
+    instead of closing a window. Colours come from T (sheet / tag_* keys are optional, so any host theme fits)."""
     import tkinter as tk
     from tkinter import ttk, messagebox, simpledialog, filedialog
     from PIL import Image, ImageTk
 
     session = session if session is not None else dict(cache=None, file=None, meta={})
-    win = tk.Toplevel(root)
-    win.title("Review and correct - preview before export")
-    win.geometry("1560x900")
-    win.minsize(1240, 740)
+    if parent is None:
+        win = tk.Toplevel(root)
+        win.title("Review and correct - preview before export")
+        win.geometry("1560x900")
+        win.minsize(1240, 740)
+    else:
+        win = tk.Frame(parent, bd=0, highlightthickness=0)
+        win.pack(fill="both", expand=True)
     win.configure(bg=T["bg"])
+
+    def _inside(e=None):
+        """Embedded: the review only reacts while it is shown and the focus or the mouse is on it."""
+        try:
+            if not win.winfo_exists() or not win.winfo_ismapped():
+                return False
+            f = win.focus_get()
+            if f is not None and str(f).startswith(str(win)):
+                return True
+            px, py = win.winfo_pointerxy()
+            x0, y0 = win.winfo_rootx(), win.winfo_rooty()
+            return x0 <= px <= x0 + win.winfo_width() and y0 <= py <= y0 + win.winfo_height()
+        except (tk.TclError, KeyError):
+            return False
+
+    def wbind(seq, fn):
+        if parent is None:
+            win.bind(seq, fn)
+            return
+        win.winfo_toplevel().bind(seq, lambda e: fn(e) if _inside(e) else None, add="+")
+
+    class _Dock(tk.Frame):
+        """Embedded mode: a panel docked over part of the review (title bar + close) instead of a floating
+        window. Answers the Toplevel calls the dialogs make (title, geometry, protocol...)."""
+
+        def __init__(self, host, big=False):
+            super().__init__(host, bg=T["bg"], bd=0, highlightthickness=1,
+                             highlightbackground=T.get("tag_muted", "#999999"))
+            self._close = self.destroy
+            bar = tk.Frame(self, bg=T.get("dock_head", T["bg"]))
+            bar.pack(fill="x", side="top")
+            self._title = tk.Label(bar, text="", anchor="w", bg=T.get("dock_head", T["bg"]),
+                                   fg=T.get("dock_fg", T["orange"]), font=(F, 11, "bold"), padx=12, pady=6)
+            self._title.pack(side="left", fill="x", expand=True)
+            x = tk.Label(bar, text="\u2715", bg=T.get("dock_head", T["bg"]), fg=T.get("dock_fg", T["orange"]),
+                         font=(F, 11, "bold"), padx=12, cursor="hand2")
+            x.pack(side="right")
+            x.bind("<Button-1>", lambda e: self._close())
+            if big:
+                self.place(relx=0, rely=0, relwidth=1, relheight=1)
+            else:
+                self.place(relx=0, rely=0, relwidth=1)
+            self.lift()
+
+        def title(self, t=None):
+            self._title.configure(text=t or "")
+
+        def protocol(self, _name, fn):
+            self._close = fn
+
+        def transient(self, *_a):
+            pass
+
+        def resizable(self, *_a):
+            pass
+
+        def geometry(self, *_a):
+            pass
+
+    def _skin(w):
+        """Embedded: plain labels / check / radio buttons sit on cards - give them the card background of the
+        host theme (stand-alone they share one background anyway)."""
+        for ch in w.winfo_children():
+            try:
+                if not ch.cget("style"):
+                    kind = ch.winfo_class()
+                    if kind in ("TLabel", "TCheckbutton", "TRadiobutton"):
+                        ch.configure(style="Card." + kind)
+            except tk.TclError:
+                pass
+            _skin(ch)
+
+    def dialog(big=False):
+        """Toplevel (stand-alone) or a panel docked over the side list / the whole review (embedded)."""
+        if parent is None:
+            return tk.Toplevel(win)
+        d = _Dock(main if big else right, big)
+        d.after(150, lambda: d.winfo_exists() and _skin(d))
+        return d
     S = dict(i=0, doc=None, src=None, zoom=0.5, photo=None, img_key=None, sel=None, sels=[], lock=False, add=False, mk=False, idx_in_tree={})
     KHEX = {k: "#%02x%02x%02x" % tuple(int(c * 255) for c in v) for k, v in KIND_RGB.items()}
 
@@ -3049,7 +3135,7 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
     left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
     left.rowconfigure(0, weight=1)
     left.columnconfigure(0, weight=1)
-    cv = tk.Canvas(left, bg="#E4D2B2", highlightthickness=0)
+    cv = tk.Canvas(left, bg=T.get("sheet", "#E4D2B2"), highlightthickness=0)
     vs = ttk.Scrollbar(left, orient="vertical", command=cv.yview)
     hs = ttk.Scrollbar(left, orient="horizontal", command=cv.xview)
     cv.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -3076,9 +3162,9 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
     tree.configure(yscrollcommand=tsb.set)
     tree.grid(row=0, column=0, sticky="nsew")
     tsb.grid(row=0, column=1, sticky="ns")
-    tree.tag_configure("rev", background="#F8CBAD")
-    tree.tag_configure("man", background="#D5E8D4")
-    tree.tag_configure("exc", foreground="#9A8466")
+    tree.tag_configure("rev", background=T.get("tag_rev", "#F8CBAD"))
+    tree.tag_configure("man", background=T.get("tag_ok", "#D5E8D4"))
+    tree.tag_configure("exc", foreground=T.get("tag_muted", "#9A8466"))
 
     ed = ttk.Frame(right, style="Card.TFrame", padding=(0, 8, 0, 0))
     ed.grid(row=1, column=0, columnspan=2, sticky="we")
@@ -3119,7 +3205,7 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
               style="Hint.TLabel", wraplength=470, justify="left").grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     bot = ttk.Frame(win, style="Card.TFrame", padding=8)
-    bot.pack(fill="x", padx=12, pady=(8, 10))
+    bot.pack(fill="x", padx=12, pady=(8, 10), side="bottom", before=main)   # keeps its room on small screens
     save_lbl = ttk.Label(bot, text="Corrections are auto-saved to a cache. Press Save to keep a project file (.ffe).",
                          style="Hint.TLabel")
     save_lbl.pack(side="left")
@@ -3170,8 +3256,10 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
             cv.delete("all")
             cv.create_text(30, 40, anchor="nw", fill=T["orange"], font=(F, 12, "bold"),
                            text=("The source PDF of this drawing was not found:\n\n" + str(rr["src"]) +
-                                 "\n\nThe list on the right still works. To see the drawing, close this window and press\n"
-                                 "'Relocate PDFs...' on the main window, then pick the folder where the PDFs are now."))
+                                 "\n\nThe list on the right still works. To see the drawing, " +
+                                 ("press '\U0001F4C1 Relocate PDFs...' above the preview" if parent is not None else
+                                  "close this window and press\n'Relocate PDFs...' on the main window") +
+                                 ", then pick the folder where the PDFs are now."))
             cv.configure(scrollregion=(0, 0, 900, 300))
             S["img_key"] = key
             return
@@ -3406,8 +3494,8 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
     cv.bind("<Control-Button-5>", on_ctrl_wheel)
     for seq, fac in (("<Control-plus>", 1.25), ("<Control-equal>", 1.25), ("<Control-KP_Add>", 1.25),
                      ("<Control-minus>", 0.8), ("<Control-KP_Subtract>", 0.8)):
-        win.bind(seq, lambda _e, f=fac: zoom_at(f, cv.winfo_width() / 2, cv.winfo_height() / 2))
-    win.bind("<Control-Key-0>", lambda _e: fit())
+        wbind(seq, lambda _e, f=fac: zoom_at(f, cv.winfo_width() / 2, cv.winfo_height() / 2))
+    wbind("<Control-Key-0>", lambda _e: fit())
 
     def go_drawing(d):
         i = S["i"] + d
@@ -3550,7 +3638,7 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
         cv.configure(cursor="crosshair")
         add_btn.configure(text="Adding...  (Esc = stop)")
         AD["stack"] = []
-        d = tk.Toplevel(win)
+        d = dialog()
         d.title("Add missing items")
         d.configure(bg=T["bg"])
         d.transient(win)
@@ -3716,7 +3804,7 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
         S["mk"] = True
         cv.configure(cursor="pencil")
         markup_btn.configure(text="Markup ON  (Esc = stop)")
-        d = tk.Toplevel(win)
+        d = dialog()
         MK["win"] = d
         d.title("Markup tools")
         d.configure(bg=T["bg"])
@@ -3905,18 +3993,18 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
             if not isinstance(win.focus_get(), (ttk.Entry, tk.Entry, ttk.Combobox)):
                 fn()
         return h
-    win.bind("<Left>", key(lambda: go_drawing(-1)))
-    win.bind("<Right>", key(lambda: go_drawing(1)))
-    win.bind("<c>", key(lambda: quick(K_ATT)))
-    win.bind("<t>", key(lambda: quick(K_STA)))
-    win.bind("<n>", key(next_review))
-    win.bind("<x>", key(toggle_counted))
-    win.bind("<a>", key(toggle_add))
-    win.bind("<Return>", key(confirm))
+    wbind("<Left>", key(lambda: go_drawing(-1)))
+    wbind("<Right>", key(lambda: go_drawing(1)))
+    wbind("<c>", key(lambda: quick(K_ATT)))
+    wbind("<t>", key(lambda: quick(K_STA)))
+    wbind("<n>", key(next_review))
+    wbind("<x>", key(toggle_counted))
+    wbind("<a>", key(toggle_add))
+    wbind("<Return>", key(confirm))
     tree.bind("<Control-a>", select_all)
     tree.bind("<Control-A>", select_all)
-    win.bind("<Control-a>", key(select_all))
-    win.bind("<Escape>", key(lambda: close_add_panel() if S["add"] else (close_markup() if S["mk"] else set_selection([]))))
+    wbind("<Control-a>", key(select_all))
+    wbind("<Escape>", key(lambda: close_add_panel() if S["add"] else (close_markup() if S["mk"] else set_selection([]))))
 
     # ------------------------------------------------------------------ Save + automatic cache
     SV = dict(dirty=False, job=None)
@@ -3965,7 +4053,7 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
         autosave()                                          # keep the cache in step with the file
         save_lbl.configure(text=f"Saved {stamp()}  ->  {path}")
 
-    win.bind("<Control-s>", lambda _e: (do_save(False), "break")[1])
+    wbind("<Control-s>", lambda _e: (do_save(False), "break")[1])
 
     # ------------------------------------------------------------------ Legend editor (once per drawing)
     LG = dict(win=None, refresh=None)
@@ -4015,7 +4103,7 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
             LG["win"].lift()
             LG["refresh"]()
             return
-        d = tk.Toplevel(win)
+        d = dialog(big=True)
         d.title("Legend of this drawing")
         d.configure(bg=T["bg"])
         d.transient(win)
@@ -4035,10 +4123,10 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
                           ("src", "Source", 150), ("n", "On plan", 70)):
             tv.heading(c, text=t_)
             tv.column(c, width=w_, anchor="center" if c in ("tag", "n") else "w")
-        tv.tag_configure("miss", background="#F8CBAD")
-        tv.tag_configure("orph", background="#E4DFEC")
-        tv.tag_configure("ocrl", background="#E4DFEC")
-        tv.tag_configure("hand", background="#D5E8D4")
+        tv.tag_configure("miss", background=T.get("tag_rev", "#F8CBAD"))
+        tv.tag_configure("orph", background=T.get("tag_info", "#E4DFEC"))
+        tv.tag_configure("ocrl", background=T.get("tag_info", "#E4DFEC"))
+        tv.tag_configure("hand", background=T.get("tag_ok", "#D5E8D4"))
         sb = ttk.Scrollbar(top, orient="vertical", command=tv.yview)
         tv.configure(yscrollcommand=sb.set)
         tv.grid(row=2, column=0, sticky="nsew")
@@ -4189,7 +4277,13 @@ def open_review_window(root, T, F, results, export_cb, start_index=0, session=No
             autosave()
         close_doc()
         win.destroy()
-    win.protocol("WM_DELETE_WINDOW", close)
+        if on_close:
+            on_close()
+    if parent is None:
+        win.protocol("WM_DELETE_WINDOW", close)
+    win.close = close
+    if parent is not None:
+        win.after(200, lambda: win.winfo_exists() and _skin(win))
     win.after(120, lambda: load(min(max(start_index, 0), len(results) - 1)))
     return win
 
@@ -4744,7 +4838,6 @@ def launch_gui():
         bar_h = (H_ - 16) / len(top)
         for i, (k_, v_) in enumerate(top):
             y0 = 8 + i * bar_h
-            w_ = 120 + (W_ - 240) * v_ / mx
             chart.create_text(8, y0 + bar_h / 2 - 1, text=k_[:22], anchor="w", fill=T["orange"], font=(F, 9))
             chart.create_rectangle(150, y0 + 3, 150 + (W_ - 280) * v_ / mx, y0 + bar_h - 3, fill=T["red"], outline="")
             chart.create_text(156 + (W_ - 280) * v_ / mx, y0 + bar_h / 2 - 1, text=f"{v_:,}", anchor="w", fill=T["orange"], font=(F, 9, "bold"))

@@ -90,3 +90,24 @@ def plan(rooms: list, layer: str, layer_mode: str = "single", prefix: str = "", 
     nums = numbering(rooms, start, order, step) if number else {}
     seq = ordered(rooms, order) if number else list(rooms)
     return [(r, room_layer(r, layer_mode, layer, prefix), nums.get(id(r))) for r in seq]
+
+
+def label_point(room) -> tuple:
+    """Where the room number text goes: the point deepest inside the room (pole of inaccessibility), so the
+    text sits clear of the walls even in L-shaped rooms or rooms with columns. Falls back to an inner point."""
+    poly = room.poly if hasattr(room, "poly") else room
+    try:
+        from shapely.ops import polylabel
+        b = poly.bounds
+        p = polylabel(poly, tolerance=max(b[2] - b[0], b[3] - b[1]) / 200.0)
+        if poly.contains(p):
+            return float(p.x), float(p.y)
+    except Exception:  # noqa: BLE001
+        pass
+    p = poly.representative_point()
+    return float(p.x), float(p.y)
+
+
+def text_height_units(height_mm: float, unit_to_m: float) -> float:
+    """Real text height in mm -> drawing units (250 mm = 2.5 mm on paper at 1:100)."""
+    return float(height_mm or 0) / 1000.0 / float(unit_to_m or 0.001)

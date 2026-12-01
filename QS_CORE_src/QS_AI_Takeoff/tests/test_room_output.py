@@ -117,3 +117,45 @@ def test_numbers_on_sample_plan_read_like_a_page(rooms):
     nums = numbering(rooms, 1, "rows")
     by = {r.name: nums[id(r)] for r in rooms}
     assert by["LIVING"] < by["MASTER BEDROOM"] < by["CORRIDOR"] < by["BEDROOM 1"] < by["BEDROOM 2"] < by["KITCHEN"]
+
+
+def test_number_printed_as_text_inside_each_room(rooms, tmp_path):
+    import ezdxf
+    from shapely.geometry import Point
+    from services.roomline_cad import export_dxf
+    out = tmp_path / "t.dxf"
+    steps = export_dxf(rooms, str(out), "QTY", 3, 0, 0.001, 4, False, number=True, start=1, order="rows",
+                       number_text=True, text_mm=250)
+    msp = ezdxf.readfile(str(out)).modelspace()
+    texts = list(msp.query("TEXT"))
+    assert len(texts) == len(rooms)
+    by_no = {int(r_no): r for r, _l, r_no in steps}
+    for t in texts:
+        assert t.dxf.layer == "QTY" and t.dxf.height == pytest.approx(250.0)          # 250 mm in a mm drawing
+        p = t.dxf.align_point
+        assert by_no[int(t.dxf.text)].poly.contains(Point(p.x, p.y))                 # inside its own room
+
+
+def test_no_text_without_numbering(rooms, tmp_path):
+    import ezdxf
+    from services.roomline_cad import export_dxf
+    out = tmp_path / "n.dxf"
+    export_dxf(rooms, str(out), "QTY", 3, 0, 0.001, 4, False, number=False, number_text=True)
+    assert not list(ezdxf.readfile(str(out)).modelspace().query("TEXT"))
+
+
+def test_v6_writer_prints_and_replaces_number_texts():
+    import os
+    import sys
+    import ezdxf
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    import dwg_measure_extractor_v6 as v6
+    rooms = [dict(poly=[(0, 0), (4000, 0), (4000, 3000), (0, 3000)], name="A", no=7),
+             dict(poly=[(5000, 0), (9000, 0), (9000, 3000), (5000, 3000)], name="B", no=8)]
+    doc = ezdxf.new("R2013")
+    doc.modelspace().add_text("NOTE", dxfattribs={"layer": "QTY"})               # a real note is kept
+    for _ in range(2):                                                          # second run replaces the first
+        v6.fp_write_dxf(doc, rooms, "QTY", 0, 0.001, (255, 0, 0), True, False, text_mm=200)
+    texts = sorted(t.dxf.text for t in doc.modelspace().query("TEXT"))
+    assert texts == ["7", "8", "NOTE"]
+    assert sorted(p.dxf.thickness for p in doc.modelspace().query("LWPOLYLINE")) == [7.0, 8.0]

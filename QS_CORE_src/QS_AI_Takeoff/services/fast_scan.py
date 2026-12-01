@@ -140,7 +140,7 @@ def _send_async(cmd, full, tr):
     def work():
         try:
             import pythoncom
-            import win32com.client
+            import win32com.client  # noqa: F401  (pywin32 present?)
             pythoncom.CoInitialize()
             from services.autocad_service import _app
             from services.autocad_session import retry
@@ -367,7 +367,6 @@ def _fresh_qs_scan(doc, full, layers, tr):
             tr("saved QS_SCAN ignored: the drawing has unsaved changes")
             return None
         if layers:
-            import json
             with open(p, encoding="utf-8", errors="replace") as fh:
                 head = fh.read(4000)
             if '"layer_filter"' in head:

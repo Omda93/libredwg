@@ -13,3 +13,5 @@ QS_AI_Takeoff/dist/
 *_qs_scan.json
 *.qs_backup_*
 *.bak
+navisworks_addins/*/bin/
+navisworks_addins/*/install_log.txt

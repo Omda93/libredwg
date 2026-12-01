@@ -8,3 +8,4 @@ pytest>=8
 # GUI: tkinter (bundled with the Windows Python installer)
 pymupdf>=1.24
 pillow>=10
+lxml>=5.2                     # faster Excel writing (openpyxl uses it when present)

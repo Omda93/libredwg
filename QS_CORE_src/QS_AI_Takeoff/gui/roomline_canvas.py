@@ -6,7 +6,9 @@ Modes (set by the tab's toolbar):
   add     click two points (snaps to line ends / lines)   -> on_add_line(x1, y1, x2, y2)
   remove  click ANY line (closing line or wall / column line) -> on_remove_line(line dict)
           wall lines are only ignored for the rooms - the drawing itself is never changed
-Wheel = zoom, right / middle drag = pan, Esc = cancel the line being drawn.
+Wheel = zoom, right / middle drag = pan, Esc = cancel the line being drawn, F = fit.
+Each room has its own soft colour; the room under the mouse is highlighted and described in a chip
+(top-left); opening-layer lines (doors / windows, close-only) are drawn dashed.
 """
 from __future__ import annotations
 
@@ -29,6 +31,8 @@ class PlanCanvas(PlanView):
         self.on_pick, self.on_toggle = on_pick, on_toggle
         self.on_add_line, self.on_remove_line, self.on_hover = on_add_line, on_remove_line, on_hover
         self.rooms, self.sel, self.bridges = [], set(), []
+        self.open_lines = np.empty((0, 4))
+        self.hover = None
         self.mode = "select"
         self.on_box = None              # callback(list_of_indices, op) op = "set" | "add" | "remove"
         self._first = None
@@ -38,14 +42,16 @@ class PlanCanvas(PlanView):
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._drag_box)
         self.bind("<ButtonRelease-1>", self._release)
-        self.bind("<Motion>", self._motion)
+        self.bind("<Motion>", self._motion, add="+")
+        self.bind("<Leave>", lambda e: self._set_hover(None), add="+")
         self.bind("<Escape>", lambda e: self.cancel())
         self.bind("<Enter>", lambda e: self.focus_set())
 
     # ------------------------------------------------------------------ data
-    def set_data(self, lines, rooms, bridges=None, keep_view=False):
+    def set_data(self, lines, rooms, bridges=None, keep_view=False, open_lines=()):
         self.set_bg_lines(lines)
-        self.rooms, self.sel = rooms, set()
+        self.open_lines = np.asarray(open_lines, dtype=float).reshape(-1, 4) if len(open_lines) else np.empty((0, 4))
+        self.rooms, self.sel, self.hover = rooms, set(), None
         self.bridges = list(bridges or [])
         segs = [tuple(s) for s in self.bg_lines.tolist()]
         segs += [(b["x1"], b["y1"], b["x2"], b["y2"]) for b in self.bridges]
@@ -85,38 +91,94 @@ class PlanCanvas(PlanView):
     def draw_overlay(self):
         c = self.colors
         x0, y0, x1, y1 = self.view_box()
+        w = str(self)
+        if len(self.open_lines):                               # door / window lines: close openings only
+            a = self.open_lines
+            vis = ~((np.maximum(a[:, 0], a[:, 2]) < x0) | (np.minimum(a[:, 0], a[:, 2]) > x1) |
+                    (np.maximum(a[:, 1], a[:, 3]) < y0) | (np.minimum(a[:, 1], a[:, 3]) > y1))
+            col = c["accent2"]
+            cmds = []
+            for s_ in a[vis][:20000].tolist():
+                p, q = self.w2s(s_[0], s_[1]), self.w2s(s_[2], s_[3])
+                cmds.append(f"{w} create line {p[0]:.1f} {p[1]:.1f} {q[0]:.1f} {q[1]:.1f} -fill {col} "
+                            f"-dash {{2 2}} -tags opening")
+            if cmds:
+                self.tk.eval("\n".join(cmds))
+        labels = []
+        n = len(c["rooms"])
         for i, r in enumerate(self.rooms):
             bx0, by0, bx1, by1 = r.poly.bounds
             if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1:
                 continue
-            on = i in self.sel
-            out = c["sel"] if on else (c["accent"] if r.include else c["muted"])
+            on, hot = i in self.sel, i == self.hover
             ext = [v for xy in r.poly.exterior.coords for v in self.w2s(*xy)]
             if r.include:
-                self.create_polygon(*ext, fill=c["fill"], outline="", stipple="gray25", tags=("room",))
-            for ring in r.poly.interiors:                                   # columns: punch the fill out
-                self.create_polygon(*[v for xy in ring.coords for v in self.w2s(*xy)], fill=c["bg"],
-                                    outline="", tags=("room",))
-            kw = {"fill": out, "width": 3 if on else 2}
-            if not r.include:
-                kw["dash"] = (5, 3)
+                fill = c["rooms_hi"][i % n] if (on or hot) else c["rooms"][i % n]
+                self.create_polygon(*ext, fill=fill, outline="", tags=("room",))
+                for ring in r.poly.interiors:                               # columns: punch the fill out
+                    self.create_polygon(*[v for xy in ring.coords for v in self.w2s(*xy)], fill=c["bg"],
+                                        outline="", tags=("room",))
+                edge = c["sel"] if on else (c["accent"] if hot else c["rooms_edge"][i % n])
+                kw = {"fill": edge, "width": 3 if (on or hot) else 2}
+            else:
+                kw = {"fill": c["sel"] if on else c["muted"], "width": 3 if on else 1.5, "dash": (5, 3)}
             for ring in [r.poly.exterior, *r.poly.interiors]:
                 self.create_line(*[v for xy in ring.coords for v in self.w2s(*xy)], **kw, tags=("room",))
-            if (bx1 - bx0) * self.scale_ > 50 and (by1 - by0) * self.scale_ > 24:
-                p = r.poly.representative_point()
-                self.create_text(*self.w2s(p.x, p.y), text=f"{r.name or r.rid}\n{r.area_m2:,.2f} m²",
-                                 fill=out if (on or not r.include) else c["fg"],
-                                 font=("Segoe UI", 8, "bold" if on else "normal"), justify="center", tags=("room",))
+            sw, sh = (bx1 - bx0) * self.scale_, (by1 - by0) * self.scale_
+            if sw > 46 and sh > 22:
+                labels.append((i, r, on, sw, sh))
+        for i, r, on, sw, sh in labels:                         # labels last: always on top of every fill
+            p = r.poly.representative_point()
+            sx, sy = self.w2s(p.x, p.y)
+            size = 7 if min(sw, sh) < 70 else 8 if min(sw, sh) < 140 else 9
+            no = getattr(r, "number", None)
+            head = (f"#{no}  " if no is not None else "") + (r.name or r.rid)
+            body = f"{r.area_m2:,.2f} m²" if r.include else f"{r.area_m2:,.2f} m²  · dropped"
+            t = self.create_text(sx, sy, text=f"{head}\n{body}", justify="center", tags=("room", "label"),
+                                 fill=c["fg"] if r.include else c["muted"],
+                                 font=(c["font"], size, "bold" if on else "normal"))
+            b = self.bbox(t)
+            if b and r.include:
+                chip = self.create_rectangle(b[0] - 4, b[1] - 2, b[2] + 4, b[3] + 2, fill=c["chip"],
+                                             outline=c["rooms_edge"][i % n], tags=("room", "label"))
+                self.tag_lower(chip, t)
         for b in self.bridges:
-            if max(b["x1"], b["x2"]) < x0 or min(b["x1"], b["x2"]) > x1 or \
-                    max(b["y1"], b["y2"]) < y0 or min(b["y1"], b["y2"]) > y1:
+            if max(b["x1"], b["x2"]) < x0 or min(b["x1"], b["x2"]) > x1 or                     max(b["y1"], b["y2"]) < y0 or min(b["y1"], b["y2"]) > y1:
                 continue
             col = c[KIND_COLOR.get(b.get("kind"), "accent2")]
             self.create_line(*self.w2s(b["x1"], b["y1"]), *self.w2s(b["x2"], b["y2"]), fill=col,
                              width=3 if b.get("kind") == "manual" else 2,
                              dash=() if b.get("kind") == "manual" else (6, 3), tags=("bridge",))
+        self.tag_raise("label")
         if self._first:
             self.create_oval(*self._dot(*self._first), outline=c["sel"], width=2, tags=("rubber",))
+        self._draw_info()
+
+    def _draw_info(self):
+        """Chip (top-left) describing the room under the mouse."""
+        self.delete("info")
+        if self.hover is None or not (0 <= self.hover < len(self.rooms)) or not self.colors:
+            return
+        c, r = self.colors, self.rooms[self.hover]
+        no = getattr(r, "number", None)
+        lines = [f"{r.name or '(no name)'}   ·   {r.rid}" + (f"   ·   No. {no}" if no is not None else ""),
+                 f"Floor {r.area_m2:,.2f} m²    Perimeter {r.perim_m:,.2f} m" +
+                 (f"    Columns {len(r.poly.interiors)}" if r.poly.interiors else ""),
+                 ("Kept" if r.include else "Dropped") + (f"   ·   layer {r.cad_layer}" if getattr(r, "cad_layer", "") else "")]
+        t = self.create_text(18, 16, anchor="nw", text="\n".join(lines), fill=c["fg"], font=(c["font"], 9),
+                             tags=("info",))
+        b = self.bbox(t)
+        n = len(c["rooms"])
+        box = self.create_rectangle(b[0] - 10, b[1] - 7, b[2] + 10, b[3] + 7, fill=c["chip"],
+                                    outline=c["rooms_edge"][self.hover % n], width=2, tags=("info",))
+        self.tag_lower(box, t)
+
+    def _set_hover(self, idx):
+        if idx == self.hover:
+            return
+        self.hover = idx
+        if not self._dragging:
+            self.schedule(25)
 
     def _dot(self, x, y, r=5):
         sx, sy = self.w2s(x, y)
@@ -244,6 +306,8 @@ class PlanCanvas(PlanView):
         if self._dragging:
             return
         x, y = self.s2w(e.x, e.y)
+        if self.mode in ("select", "toggle") and not self._box0:
+            self._set_hover(self.room_at(x, y))
         if self.mode == "add":
             sx, sy, kind = self.snap(x, y)
             self.delete("snap")

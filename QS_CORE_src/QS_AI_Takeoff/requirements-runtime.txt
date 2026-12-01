@@ -7,3 +7,5 @@ numpy==2.5.0
 # PDF Tools > FF&E take-off (versions not pinned yet)
 pymupdf>=1.24
 pillow>=10
+# v8.8: openpyxl writes Excel ~20 % faster when lxml is installed (used automatically, no code needed)
+lxml>=5.2

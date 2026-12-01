@@ -111,6 +111,16 @@ class RoomlineTab(RoomActions, ttk.Frame):
         ttk.Label(s3, text="Solid layers (not rooms)").grid(row=len(PARAMS), column=0, sticky="w")
         self.solid = tk.StringVar(value=cfg.get("solid", "*COL*"))
         ttk.Entry(s3, textvariable=self.solid, width=7).grid(row=len(PARAMS), column=1, padx=4)
+        lo = ttk.Label(s3, text="Opening layers (close only)")
+        lo.grid(row=len(PARAMS) + 1, column=0, sticky="w")
+        self.openings = tk.StringVar(value=cfg.get("openings", "*DOOR*,*WIN*,*GLAZ*"))
+        eo = ttk.Entry(s3, textvariable=self.openings, width=7)
+        eo.grid(row=len(PARAMS) + 1, column=1, padx=4)
+        tip = ("Door / window / frame layers, wildcards (Revit exports often put doors on *Detail*). Their straight "
+               "lines close openings, but door swings, door leaves and furniture outlines on them never make or "
+               "split a room. Do NOT tick these layers in list 2.")
+        for w in (lo, eo):
+            w.bind("<Enter>", lambda e, tip=tip: self._hint(tip))
         s4 = ttk.LabelFrame(left, text="4  Room names (texts inside each room)", style="Step.TLabelframe", padding=6)
         s4.pack(fill="x", pady=(6, 0))
         nm = cfg.setdefault("names", {})
@@ -165,7 +175,7 @@ class RoomlineTab(RoomActions, ttk.Frame):
         lrow.pack(fill="x")
         legend(lrow, [("accent", "kept", None), ("muted", "dropped", (5, 3)),
                      ("accent2", "auto line", (6, 3)), ("ok", "gap closed", (6, 3)),
-                     ("warn", "your line", None)]).pack(side="left")
+                     ("warn", "your line", None), ("accent2", "door / window (close only)", (2, 2))]).pack(side="left")
         self.hint = ttk.Label(mid, text=MODES[0][2], style="Hint.TLabel", wraplength=900, justify="left")
         self.hint.pack(fill="x", pady=(4, 0))
 
@@ -256,6 +266,7 @@ class RoomlineTab(RoomActions, ttk.Frame):
         if lay:
             cfg["layers"] = lay
         cfg["solid"] = self.solid.get()
+        cfg["openings"] = self.openings.get()
         cfg.setdefault("names", {}).update({k: v.get() for k, v in self.nv.items()})
 
     def _dwg_key(self) -> str:
@@ -384,6 +395,11 @@ class RoomlineTab(RoomActions, ttk.Frame):
                     if any(k in l.upper() for k in keys) and not any(b in l.upper() for b in bad)}
         self._chosen = pick
         self._fill_layers()
+        rm = self._roles()
+        door = sorted(l for l in self._all_layers if (rm.get(l) or {}).get("role") == "DOOR_WINDOW")
+        if door:
+            have = [x.strip() for x in self.openings.get().split(",") if x.strip()]
+            self.openings.set(",".join(have + [l for l in door if not match_layer(l, have)]))
         why = "; ".join(f"{l}: {', '.join(self._roles()[l]['reasons'][:2])}" for l in sorted(pick)
                         if l in self._roles())
         self._hint(f"Drawing analysed - {summary(rows)}.  Picked: {why or ', '.join(sorted(pick))}")
@@ -421,7 +437,12 @@ class RoomlineTab(RoomActions, ttk.Frame):
             return
         solid = [s.strip() for s in self.solid.get().split(",") if s.strip()]
         cfg = self._cfg()
-        cfg.update(p, layers=layers, solid=self.solid.get())
+        cfg.update(p, layers=layers, solid=self.solid.get(), openings=self.openings.get())
+        opl = [s.strip() for s in self.openings.get().split(",") if s.strip()]
+        both = [lay for lay in layers if match_layer(lay, opl)]
+        if both:                                          # ticked as a wall AND an opening: opening wins
+            layers = [lay for lay in layers if lay not in both]
+            self._hint("Used as opening layers only (not room edges): " + ", ".join(both))
         ed = self._edits()
         manual, removed, hidden = list(ed["manual"]), list(ed["removed"]), list(ed["hidden"])
         u = self.state.project.rules.get("unit_to_m", 0.001)
@@ -434,15 +455,18 @@ class RoomlineTab(RoomActions, ttk.Frame):
         def work():
             lines = self._scan_lines()
             rooms, info = detect_rooms(lines, layers, u, solid_layers=solid, manual=manual, removed=removed,
-                                       hidden=hidden, **p)
+                                       hidden=hidden, opening_layers=opl, **p)
             segs = [(float(l["x1"]), float(l["y1"]), float(l["x2"]), float(l["y2"]))
                     for l in lines if not l.get("chord") and match_layer(l.get("layer"), layers)]
+            ops = [(float(l["x1"]), float(l["y1"]), float(l["x2"]), float(l["y2"]))
+                   for l in lines if opl and not l.get("chord") and match_layer(l.get("layer"), opl)
+                   and not match_layer(l.get("layer"), layers)]
             for r in rooms:                       # keep names / keep-drop choices of the previous run
                 for pt, name, inc, by, no, lay in old:
                     if r.poly.contains(pt):
                         r.name, r.include, r.named_by, r.number, r.cad_layer = name, inc, by, no, lay
                         break
-            return rooms, info, segs
+            return rooms, info, segs, ops
 
         def done(out, err):
             self._busy = False
@@ -451,9 +475,11 @@ class RoomlineTab(RoomActions, ttk.Frame):
                 self.msg.configure(text="Detection failed - see log.", foreground=theme.msg_color("err"))
                 messagebox.showerror("Room boundaries", err.splitlines()[0], parent=self)
                 return
-            self.rooms, self.info, segs = out
+            self.rooms, self.info, segs, ops = out
             self.read_names(quiet=True)
-            self.canvas.set_data(segs, self.rooms, self.info.get("bridge_lines"), keep_view=keep_view)
+            self.canvas.unit_to_m = u
+            self.canvas.set_data(segs, self.rooms, self.info.get("bridge_lines"), keep_view=keep_view,
+                                 open_lines=ops)
             self._fill_tree()
             i = self.info
             kinds = {}
@@ -463,7 +489,8 @@ class RoomlineTab(RoomActions, ttk.Frame):
                 text=f"✔ {i['rooms']} rooms from {i['lines']:,} lines   ·   "
                      f"closing lines: {kinds.get('opening', 0)} openings · {kinds.get('side', 0)} beside walls · "
                      f"{kinds.get('snap', 0)} gaps · {kinds.get('manual', 0)} yours · {i.get('hidden', 0)} lines removed   ·   "
-                     f"ignored: {i['narrow']} strips, {i['small']} small, {i['solid']} solid\n"
+                     f"ignored: {i['narrow']} strips, {i['small']} small, {i['solid']} solid, "
+                     f"{i.get('detail', 0)} furniture / frames\n"
                      "A room missing? Its outline leaks somewhere - use ✏ Add line across the gap.",
                 foreground=theme.msg_color("ok"))
             self._log("ROOMS_DETECTED", f"{i['rooms']} rooms, layers {', '.join(layers)}")

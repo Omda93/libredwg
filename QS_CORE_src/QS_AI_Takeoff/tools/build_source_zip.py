@@ -30,6 +30,7 @@ V6_SRC = os.path.join(APP_DIR, "V6 ----dwg_measure_extractor.py")
 V6_DST = "dwg_measure_extractor_v6.py"
 PKG = "DWG_QS_Tools_src"
 
+SIDE_MODULES = ["qs_ffe_takeoff.py", "qs_quality.py", "qs_spotter.py", "QS_CORE.pyw"]
 TOP_FILES = ["main.py", "README.md", "requirements.txt", "requirements-runtime.txt", "Start_QS_Takeoff.bat"]
 CODE_PKGS = ["engine", "services", "gui", "reports"]
 CONFIG_FILES = ["project_rules.json", "layer_mapping.json", "ui.json", "qs_core.ico", "qs_track_core.mp3"]
@@ -78,6 +79,12 @@ def stage(dst_root: str) -> dict:
     report = {"code": [], "stale_skipped": []}
 
     _copy(V6_SRC, os.path.join(dst_root, V6_DST))
+    for side in SIDE_MODULES:                                            # modules QS CORE imports from its folder
+        if os.path.isfile(os.path.join(os.path.dirname(V6_SRC), side)):
+            _copy(os.path.join(os.path.dirname(V6_SRC), side), os.path.join(dst_root, side))
+    nav = os.path.join(os.path.dirname(V6_SRC), "navisworks_addins")      # Navisworks Tools add-ins (source)
+    if os.path.isdir(nav):
+        _copy_tree(nav, os.path.join(dst_root, "navisworks_addins"), exclude={"install_log.txt"})
     for f in TOP_FILES:
         if os.path.exists(os.path.join(QS, f)):
             _copy(os.path.join(QS, f), os.path.join(qs_dst, f))

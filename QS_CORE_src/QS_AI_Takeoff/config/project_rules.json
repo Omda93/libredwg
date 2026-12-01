@@ -1,8 +1,7 @@
 {
-  "project_name": "DRIVE SPACE",
+  "project_name": "Sample Project",
   "project_code": "SAMPLE-001",
   "rule_set_version": "1.0",
-  "source_drawing": "C:\\Users\\user\\Desktop\\DRIVE SPACE\\QSA-GF-BLCW NEW 03-09-2026.dwg",
   "drawing_units": "Millimetres",
   "insunits_expected": 4,
   "unit_to_m": 0.001,
@@ -81,7 +80,7 @@
       "requires_approval": true
     }
   ],
-  "output_dir": "C:\\Users\\user\\Desktop\\DRIVE SPACE",
+  "output_dir": "output",
   "note": "deduction_policy / thresholds must come from the project BOQ preambles. Values here are placeholders and quantities are PROVISIONAL until confirmed.",
   "room_boundaries": {
     "version": 2,
@@ -99,45 +98,8 @@
     "min_area_m2": 1.5,
     "min_width_m": 0.45,
     "tol_m": 0.01,
-    "layers": [
-      "AL-Detail Items",
-      "AL-Lines",
-      "AR-Columns",
-      "AR-Walls",
-      "AR-Window",
-      "ST-Structural Columns"
-    ],
     "solid": "*COL*",
-    "edits": {
-      "c:\\users\\user\\onedrive - mobco-group\\cloudstorage - 01- raffles hotel & branded residence\\00-vos\\metal trims to brass\\branded floor finishes\\typical 4 bedroom duplex - level 1\\dg-dsh-261-0415-lwd-dwg-id-2l1-0030149_dwg.dwg": {
-        "manual": [
-          [
-            -331804.9677,
-            -344323.4907,
-            -332834.9677,
-            -344323.4907
-          ],
-          [
-            -332834.9677,
-            -344173.4907,
-            -331804.9677,
-            -344173.4907
-          ]
-        ],
-        "removed": [],
-        "hidden": []
-      }
-    },
-    "draw": {
-      "layer": "7AMOOO",
-      "aci": 5,
-      "width_mm": 60.0,
-      "material": true,
-      "replace": true,
-      "scope": "included"
-    }
+    "openings": "*DOOR*,*WIN*,*GLAZ*"
   },
-  "_linked_folder": "C:\\Users\\user\\Desktop\\DRIVE SPACE",
-  "_linked_name": true,
   "scan_only_layers": true
 }

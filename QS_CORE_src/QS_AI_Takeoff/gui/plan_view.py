@@ -5,6 +5,8 @@
 * Background lines are culled to the view and decimated (pieces shorter than ~1 px are skipped
   when the view holds many lines).
 * Colours follow the active theme (gui.theme.C).
+* HUD: scale bar (bottom-left) and cursor coordinates in metres (bottom-right) when unit_to_m is set.
+* Keys: F / Home = fit, + / - = zoom.
 """
 from __future__ import annotations
 
@@ -15,6 +17,8 @@ import numpy as np
 from gui import theme
 
 MAX_BG = 70000          # background line items per redraw
+ROOM_PALETTE = ("#4C8DF6", "#2FBF71", "#E0B03A", "#A371F7", "#22C3D6", "#F57C3A", "#E255A1", "#8BC34A",
+                "#5C6BC0", "#26A69A", "#FF7043", "#AB47BC", "#29B6F6", "#D4E157", "#EC407A", "#E5484D")
 
 
 class PlanView(tk.Canvas):
@@ -27,6 +31,8 @@ class PlanView(tk.Canvas):
         self._job = None
         self._dragging = False
         self.colors = {}
+        self.unit_to_m = None           # drawing unit in metres -> scale bar + coordinates
+        self._cursor = None
         theme.on_change(self._paint)
         self.bind("<Configure>", lambda e: self.schedule(0))
         self.bind("<MouseWheel>", self._wheel)                     # Windows / macOS
@@ -36,6 +42,13 @@ class PlanView(tk.Canvas):
             self.bind(f"<ButtonPress-{b}>", self._pan_start)
             self.bind(f"<B{b}-Motion>", self._pan_move)
             self.bind(f"<ButtonRelease-{b}>", self._pan_end)
+        for k in ("f", "F", "<Home>"):
+            self.bind(k if k.startswith("<") else f"<Key-{k}>", lambda e: self.fit())
+        for k, f in (("<plus>", 1.25), ("<equal>", 1.25), ("<KP_Add>", 1.25), ("<minus>", 0.8),
+                     ("<KP_Subtract>", 0.8)):
+            self.bind(k, lambda e, f=f: self.zoom_center(f))
+        self.bind("<Motion>", self._hud_motion, add="+")
+        self.bind("<Leave>", lambda e: (setattr(self, "_cursor", None), self.delete("hudxy")), add="+")
 
     # ------------------------------------------------------------------ theme
     def _paint(self, c):
@@ -44,7 +57,12 @@ class PlanView(tk.Canvas):
             bg=c["entry"], line=theme.blend(c["entry"], c["fg"], 0.38), fg=c["fg"], muted=c["muted"],
             accent=c["accent"], sel=c["warn"], ok=c["ok"], err=c["err"], accent2=c["accent2"],
             fill=theme.blend(c["entry"], c["accent"], 0.45 if dark else 0.35),
-            fill_off=theme.blend(c["entry"], c["muted"], 0.18), border=c["border"])
+            fill_off=theme.blend(c["entry"], c["muted"], 0.18), border=c["border"], dark=dark,
+            font=c.get("font", "Segoe UI"),
+            chip=theme.blend(c["entry"], c["card"], 0.6), chip_fg=c["fg"],
+            rooms=[theme.blend(c["entry"], p, 0.30 if dark else 0.24) for p in ROOM_PALETTE],
+            rooms_hi=[theme.blend(c["entry"], p, 0.55 if dark else 0.48) for p in ROOM_PALETTE],
+            rooms_edge=[theme.blend(c["entry"], p, 0.85) for p in ROOM_PALETTE])
         self.configure(bg=self.colors["bg"], highlightbackground=c["border"], highlightcolor=c["accent"])
         self.schedule(0)
 
@@ -105,6 +123,7 @@ class PlanView(tk.Canvas):
             return
         self.draw_bg()
         self.draw_overlay()
+        self.draw_hud()
 
     def draw_bg(self):
         a = self.bg_lines
@@ -123,12 +142,76 @@ class PlanView(tk.Canvas):
         sx1, sy1 = (v[:, 0] - self.ox) * s, (self.oy - v[:, 1]) * s
         sx2, sy2 = (v[:, 2] - self.ox) * s, (self.oy - v[:, 3]) * s
         col = self.colors["line"]
-        cl = self.create_line
-        for p in zip(sx1.tolist(), sy1.tolist(), sx2.tolist(), sy2.tolist()):
-            cl(*p, fill=col, tags=("bg",))
+        # one Tcl script for all lines: a Python -> Tk call per line is the slow part on big plans
+        w = str(self)
+        cmds = [f"{w} create line {a:.1f} {b:.1f} {c:.1f} {d:.1f} -fill {col} -tags bg"
+                for a, b, c, d in zip(sx1.tolist(), sy1.tolist(), sx2.tolist(), sy2.tolist())]
+        if cmds:
+            self.tk.eval("\n".join(cmds))
 
     def draw_overlay(self):
         """Override: rooms, bridges, generated lines..."""
+
+    # --------------------------------------------------------------- HUD
+    def _nice(self, v):
+        """1, 2, 5 x 10^n not above v."""
+        import math
+        if v <= 0:
+            return 0
+        e = 10 ** math.floor(math.log10(v))
+        return max(m * e for m in (1, 2, 5) if m * e <= v)
+
+    def draw_hud(self):
+        self.delete("hud")
+        if not self.unit_to_m or not self.colors:
+            return
+        c = self.colors
+        H = self.winfo_height()
+        m_per_px = self.px(1) * self.unit_to_m
+        L = self._nice(m_per_px * 140)                        # bar <= 140 px
+        if L <= 0:
+            return
+        px = L / m_per_px
+        x0, y0 = 14, H - 16
+        self.create_rectangle(x0 - 6, y0 - 20, x0 + px + 46, y0 + 8, fill=c["chip"], outline=c["border"],
+                              tags=("hud",))
+        for i in range(4):                                    # alternating 4-part bar, like a drawing sheet
+            a, b = x0 + px * i / 4, x0 + px * (i + 1) / 4
+            self.create_rectangle(a, y0 - 3, b, y0 + 2, fill=c["fg"] if i % 2 == 0 else c["chip"],
+                                  outline=c["fg"], tags=("hud",))
+        txt = f"{L:g} m" if L >= 1 else f"{L * 1000:g} mm"
+        self.create_text(x0, y0 - 6, text="0", anchor="sw", fill=c["muted"], font=(c["font"], 8), tags=("hud",))
+        self.create_text(x0 + px + 4, y0, text=txt, anchor="w", fill=c["fg"], font=(c["font"], 8, "bold"),
+                         tags=("hud",))
+        self._draw_xy()
+
+    def _draw_xy(self):
+        self.delete("hudxy")
+        if not self.unit_to_m or not self._cursor or not self.colors:
+            return
+        c = self.colors
+        x, y = self.s2w(*self._cursor)
+        u = self.unit_to_m
+        t = self.create_text(self.winfo_width() - 12, self.winfo_height() - 10, anchor="se",
+                             text=f"X {x * u:,.2f} m   Y {y * u:,.2f} m", fill=c["muted"],
+                             font=(c["font"], 8), tags=("hudxy",))
+        b = self.bbox(t)
+        if b:
+            r = self.create_rectangle(b[0] - 6, b[1] - 3, b[2] + 6, b[3] + 3, fill=c["chip"], outline=c["border"],
+                                      tags=("hudxy",))
+            self.tag_lower(r, t)
+
+    def _hud_motion(self, e):
+        self._cursor = (e.x, e.y)
+        if not self._dragging:
+            self._draw_xy()
+
+    def zoom_center(self, f):
+        class _E:
+            pass
+        e = _E()
+        e.x, e.y, e.delta = self.winfo_width() / 2, self.winfo_height() / 2, 1 if f > 1 else -1
+        self._wheel(e)
 
     # ------------------------------------------------------------ navigation
     def _wheel(self, e, delta=None):

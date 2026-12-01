@@ -254,3 +254,479 @@ GUI    -> gui/main_window.py notebook; long jobs run on gui/app_state worker thr
   in `gui/widgets.py`.
 - **Not yet verified against a live AutoCAD** (no AutoCAD in the build environment): the COM writes of
   `Thickness` / `Layer` use the same `_put` fallback as `Material`. DXF output is covered by the tests.
+
+## v6.9 — 2D Takeoff in ONE tab (QS CORE main window)
+- `Rooms & FF&E`, `Plaster · Paint · Floor · Ceiling` and `Text Sum & Count` are merged into one page **📐 2D Takeoff**:
+  ① Boundary layers - `📋 List all layers` reads EVERY layer of the first ticked drawing (`fp_layer_inventory`: line
+  pieces per layer incl. block contents + role guess); the user ticks them, `✨ Auto-detect` only pre-ticks.
+  Ticked names go to `fp_wall_layers` as exact patterns (`fp_layer_pat`).
+  ② Drawing accuracy - line tolerance (mm, default 5; the area precision grid is tol/50), drafting gaps (mm),
+  opening / door-beside-wall (m), min / max room area. They override the saved preview settings in `qs_floor_rooms`.
+  ③ ④ Generate - `_fp_takeoff_dialog` asks Flooring / Ceiling / Walls + heights (wall height can = ceiling height,
+  door blocks + w × h deduction), then the layer / style dialog (room name -> Material, number -> Thickness).
+  `fp_room_quantities` adds floor, skirting, ceiling, wall gross / doors / net per room; Excel `2D_Takeoff_<kinds>_*.xlsx`.
+  Room schedule & FF&E and Text sum & count are folded sections on the same page; the preview window and the wall
+  faces takeoff open from buttons there.
+- Checked on `tools/make_rooms_test.py`: areas identical at 1 / 5 / 10 mm tolerance and equal to the expected values.
+
+## v7.0 — Room boundaries accuracy (units + opening layers), better 2D / 3D previews
+- **Root cause of "too many / wrong rooms"**: `$INSUNITS` lies. The 3 Bedroom Simplex plan is drawn in mm but saved as
+  metres -> every tolerance was 1000x too small (269 "rooms"; 18-19 real ones after the fix).
+  `engine/units.py: guess_unit_to_m(lines, declared, texts)` scores mm / cm / in / ft / m on three checks: share of
+  parallel-line gaps that become 80-450 mm walls, median text height 0.04-0.8 m, plan extent 2 m - 2 km
+  (wall gaps alone are ambiguous: 20-50 mm finish / frame double lines look like cm walls). The declared unit is
+  replaced only when it fails a check another unit passes.
+  Walls & Rooms: `MainWindow._check_units` after every scan (popup once per drawing, `rules.unit_fixes`), also fixes
+  `insunits_expected`. V6 2D Takeoff: `_fp_units` in `qs_floor_rooms` / `fp_layer_inventory` (a unit chosen in
+  Settings still wins).
+- **Opening layers** (`detect_rooms(..., opening_layers=)`, Room Boundaries step 3 "Opening layers (close only)",
+  cfg `openings`, default `*DOOR*,*WIN*,*GLAZ*`; Auto-detect adds DOOR_WINDOW layers; a layer ticked as wall AND
+  matching an opening pattern is used as opening). Their straight lines close openings but: arc pieces are skipped,
+  door leaves drawn open are dropped (`_door_leaf_test`: an end that meets a swing piece and no other line),
+  no closing line starts from them, faces / holes outlined only by them are ignored (furniture, frames: info `detail`).
+  On the real plan: windows / Revit door frames on `AL-Detail Items` as opening layers -> left terrace found, no
+  door-swing triangles, Dirty Kitchen / Lobby / Study / Powder Room separate. `AL-Lines` there holds corner-to-corner
+  marks - not an opening layer.
+- 2D preview (`gui/plan_view.py`, `gui/roomline_canvas.py`): colour per room, label chips (#number, name, area),
+  hover highlight + info chip, opening lines dashed, scale bar + X/Y in metres, F / Home / + / -, background lines in
+  one Tcl script.
+- 3D facade preview (`FacadePreview`): faces shaded by direction, ground grid + footprint, hover chip with No. /
+  type / area / layer / material / net, the clicked region stays highlighted while orbiting.
+- Tests: `tests/test_units_openings.py` (79 tests in total).
+
+## v7.1 — One level of navigation (no tabs inside tabs)
+- QS CORE main window: every tool of 3D Facade (Union · Regions & labels · Subcontractors · Facade Takeoff) and CAD
+  Tools (Labels · Openings · Rename) is its own entry in the left rail, under its section (`App._nav_tools`, painted
+  in `_paint_nav`). The tool notebooks use `Flat.TNotebook` (tab layout removed); `_goto` / `nb.select` still work.
+- Walls & Rooms: the 11-tab notebook is replaced by a grouped, numbered step list (`MainWindow.STEPS`, `_build_rail`):
+  Start · Plaster & paint 1-6 · Floor & ceiling · More. `self.nb` stays (tab-less) so `nb.select(screen)` is unchanged.
+
+## v7.2 — Room number printed as TEXT inside each room
+- The number written to the polyline Thickness can also be printed as a TEXT (middle-centre, real height in mm,
+  default 250) at the point deepest inside the room (`engine/room_output.label_point`, shapely `polylabel` - stays
+  inside L-shaped rooms), on the room's own layer.
+- Walls & Rooms: Draw dialog section 3 "Also print the number as text inside each room" + height; `draw_com` /
+  `export_dxf` (`number_text`, `text_mm`) return the text handles (`kind: "text"`), so Undo, Move to layer and
+  Number rooms (`set_numbers(..., texts)` rewrites TextString) keep text and Thickness in step.
+- V6 2D Takeoff (Generate → layer & style dialog): "Print the number as text inside each room  height (mm)"
+  (`fp_number_text`, `fp_number_text_mm`); `fp_write_dxf` / `fp_write_com(text_mm=)`.
+- Replace mode also erases the old number texts on the layer - only TEXTs that are a bare number, notes stay.
+- Tests: 82.
+
+## v7.3 — Fast 3D preview restored · clear idle state · version shown
+- **3D facade preview**: the numpy engine (built on a side branch after v6.7, never in v6.8-v7.2) is merged into
+  v7.2's preview, and the shading, ground grid, hover chip and kept highlight all stay.
+  `_geom` caches the corners as numpy arrays, plus the kind order, wall mask, hyperlink group ids and the face shade
+  `sh`. `_pnp` projects all corners at once, cached per view. `_styles` caches the Tcl fill / outline per colour
+  scheme and view (the shading only applies in 3D).
+  `draw()` culls, depth-sorts (`np.lexsort`) and picks the level of detail as array maths, then sends one Tcl script.
+  Wall numbers are emitted in depth order with their wall, so hidden back-wall numbers don't show through.
+  Polygons with corners beyond ±15,000 px are clipped by `_clip_poly`.
+  `self._rid` (row → its canvas items) feeds `_highlight` / `_tip`, so there is no scan of all items per hover.
+  Interaction: pan = `canvas.move("g")`. Wheel in = `canvas.scale("g")`, wheel out = a fast redraw.
+  Orbit = the 1,600 biggest regions on screen (`FAST_CAP`), coalesced with `after_idle`. The full picture follows
+  150-250 ms after the mouse rests.
+  The zoom follows the wheel delta (touch-pads), pinch / Ctrl+wheel = zoom, Alt+wheel = tilt.
+  The zoom is clamped to 1/8 … 4000 × Fit.
+  Benchmark, 24,320 regions: a drag / zoom step went from ~900 ms (v7.2) to ~25 ms.
+- **Footer**:
+  - The background Quick Select value-list read shows "Values i / n" and then returns the bar / counter to the idle state.
+  - The HUD shows 100 % as soon as it says COMPLETED.
+  - The disabled Stop button is grey (it looked active in red).
+- `APP_VERSION = "7.3"` is shown in the window title and the footer (next to the signature) - bump it with every shared build.
+- `QS_AI_Takeoff/pytest.ini` (`testpaths = tests`): `pytest` from that folder no longer collects the
+  AutoCAD-only `tools/test_*.py` scripts. 82 tests pass.
+- Unused variables / imports removed (pyflakes). The few left are intentional (availability checks, a dict read).
+
+## v7.4 — PDF Tools: review & preview inside QS CORE (no window inside a window), all themes
+- PDF Tools has two rail entries: **FF&E Take-Off** and **🔍 Review & preview** (`_ffe_build_review_tab`).
+  After a count the preview opens there by itself (`_ffe_done` → `_ffe_show_review`); "Review & preview the drawings",
+  `📂 Open session…` (.ffe) and `📁 Relocate PDFs…` (`F.relocate_sources`) work on the same page. Export Excel from
+  the preview = `_ffe_export_review` (worker thread + `save_session_beside`). The separate FF&E program is no longer
+  started from QS CORE (it still runs on its own: `python qs_ffe_takeoff.py`).
+- `qs_ffe_takeoff.open_review_window(..., parent=<frame>, on_close=)`: built inside the frame; keys bound on the
+  toplevel but only act while the review is shown and focus / mouse is on it (`wbind` / `_inside`); Add missing
+  items / Markup tools / Legend editor become docked panels (`_Dock`, title bar + ✕) instead of floating windows;
+  `win.close()` auto-saves. parent=None = the old stand-alone window, unchanged.
+- Themes: V6 `ThemeManager.apply` defines `Bold.TLabel`, `Hint.TLabel`, `Nav.TButton` (the review's styles);
+  `_ffe_palette` maps the theme to the review colours (`sheet`, `tag_rev`, `tag_ok`, `tag_info`, `tag_muted`,
+  `dock_*`); plain labels / check / radio buttons get the `Card.*` styles (`_skin`); a theme switch rebuilds the
+  preview (corrections live in the results).
+- The review's bottom bar (Save / Save as / Export / Close) is packed before the plan area - always visible.
+- `APP_VERSION = "7.4"`.
+
+## v7.5 — Motion system (premium feel, zero cost to the work)
+- One motion language: `MOTION_HOVER` 150 ms, `MOTION_ENTER` 240 ms + `MOTION_STAGGER` 45 ms, `ease_out`
+  (≈ CSS cubic-bezier(.2,.7,.2,1)), `ease_back` for the success pop.
+- `App._motion_ok()` gates every animation. It needs the Settings "Animations" box ticked and Windows
+  "Animation effects" on (`os_reduced_motion()`, SPI_GETCLIENTAREAANIMATION via ctypes, read once).
+  It is off while a job runs (`running`, `labeling`, `_cad_active`, `_hud_jobs`), so all the CPU goes to the
+  work. When it is off, every state is set at once.
+- **Home workflow cards**:
+  - Drawn once at rest, tagged `t<i>`. Hover only re-colours and moves that card's own items (`_tile_apply`):
+    a 3 px lift, accent border, two-step glow, soft shadow, the bottom bar growing to full width and the
+    "LAUNCH →" arrow moving 4 px. One 16 ms timer runs for all the cards (`_tiles_tick`).
+  - Hover used to redraw the whole Home page; it is now ~10 ms vs ~26 ms per hover change.
+  - Pressed state: the card sinks 2 px with a darker border. A click = press + release on the same card.
+  - Keyboard: Tab / arrows / Enter / Space, with a dashed cyan focus ring shown only after a key.
+  - Entrance (`_home_entrance`): the cards fade in from the background and rise 10 px, 45 ms apart. It runs on the
+    first show and when you come back to Home from another page, never on resize, theme or KPI refresh.
+- **Theme switch** (`_set_theme`): the window dims to 88 %, the theme goes on in one pass, then it fades back in
+  over 180 ms, so a half-repainted page is never seen. The switch itself is not slower (~170 ms).
+- **HUD success**: the status dot pops into a check badge (`ease_back`, 0.32 s) and one light sweep runs along
+  the segment bar (0.6 s). The HUD paints at 20 ms only for those 0.6 s.
+- Footer fix: the idle counter and bar agree. `_update_sel_label` resets both, unless a result is still on
+  screen (HUD busy / done).
+
+## v7.6 — Navisworks Tools · Point Coordinate Spotter add-in
+- New rail page **🧭 Navisworks** (`navis`) and a Home card (`TASKS`, `_tile_art("navis")`). A short last row of
+  Home cards now spreads over the full width.
+- The add-in source ships in `navisworks_addins/PointSpotter/`: C# sources, `build_and_install.bat`, `install.ps1`,
+  `uninstall.bat` and the README. Bundled version = `src/Log.cs` `Version` (`pcs_bundled_version`).
+  `build_source_zip.py` and `build_dist.py` copy the folder.
+- `navis_find_installs()` uses the same search as the add-in's installer: Program Files / `\Autodesk` on each
+  fixed drive plus the Uninstall registry keys. A copy only counts if it has `Autodesk.Navisworks.Api.dll`, and
+  Freedom is skipped. Each copy shows whether `Plugins\PointSpotter\PointSpotter.dll` is in it, and its date.
+- **Install / update** (`_pcs_install`):
+  - Refuses while `Roamer.exe` runs (`navis_running`).
+  - Copies the add-in to `%LOCALAPPDATA%\QS_CORE\navisworks\PointSpotter` (writable, because the installer
+    writes `bin\` and `install_log.txt` beside itself) and starts `build_and_install.bat` with ShellExecute.
+    The .bat raises itself to admin.
+  - Installs into every Navisworks found, or the one picked in "Install into".
+  - Polls `install_log.txt` for `Result: n installed, m failed` / `[ERROR]`, copies the installer lines into the
+    Log page and re-detects. If no log appears within 2 min, the admin prompt was declined.
+  - Uninstall runs the add-in's `uninstall.bat`.
+- **Saved points without Navisworks**:
+  - `pcs_sessions()` reads `%APPDATA%\PointSpotter\sessions\*.json` (DataContract JSON: Model, Units, Points).
+    `pcs_settings()` reads `settings.txt`.
+  - `pcs_out()` repeats the add-in's `SpotterState.Out()`: model units → OutputUnit, then + OffsetX/Y/Z
+    calibration. `pcs_label()` = Name or Prefix + 000, and snap counts follow the add-in (Surface / Imported /
+    snapped).
+  - `write_pcs_workbook()` writes a Points sheet (all models, flat, number format from Decimals) and a Models
+    summary. No signature.
+  - The table shows the points of one model or all; "Open a .json list…" adds a list saved anywhere.
+  - Worker results come back through `self.q` (`call_ui`) via the new `App._bg(work, done)`.
+- `APP_VERSION = "7.6"`.
+
+## v7.7 — Slogan: bright, glint and sparks
+- "ONE TOOLSET. ONE WORKFLOW." in the header and on the Home banner is built by `_motto_build(where, …)`:
+  - a 4-way soft bloom behind the words, and the letters slightly brighter;
+  - one text item per letter, so a light glint can sweep across the words: white on dark themes, accent2 on
+    light ones. The glint is 0.95 s in every `MOTTO_CYCLE` (6 s).
+  - A 4-point spark rides the glint, and 5 sparks twinkle around the words (`MOTTO_TWINKLES`, 0.6 s each).
+- One timer (`_motto_tick`) for both places: 30 fps only while something moves, otherwise 250 ms. It only
+  re-colours letters whose glint level changed. Average tick ≈ 0.4 ms. Home is skipped while it is not shown.
+- Gated by `_motion_ok()` and the app being active: while a job runs, with Windows animation effects off,
+  or with Animations unticked, the slogan stays still and bright.
+- `APP_VERSION = "7.7"`.
+
+## v7.8 — Slogan: modern / intelligent (replaces the v7.7 sparks)
+- `_motto_build(where, …, decode=)` draws the words letter by letter over a hairline "signal" line:
+  - **Decode-in**: on the first show of the window and when you come back to Home, each letter cycles through
+    code glyphs (`MOTTO_GLYPHS`) and settles left to right (0.12 s + 24 ms per letter, ≈0.7 s), lit in the
+    second accent for 50 ms as it lands.
+  - **Gradient shimmer**: every `MOTTO_CYCLE` (7 s) a soft accent → accent2 band (cosine profile, 0.22 of the
+    width) flows through the words in `MOTTO_SWEEP` (1.6 s, ease-out). On dark themes it's orange → cyan,
+    on Light it's blue → violet.
+  - **Signal**: a 46 px pulse and a node run along the hairline under the band.
+- The stars and twinkles are removed. Same gating (`_motion_ok`, app active) and the same single timer:
+  33 ms only while moving, otherwise 250 ms. Average tick ≈ 0.6 ms.
+- `APP_VERSION = "7.8"`.
+
+## v7.9 — Core Console jobs on other PCs (SECURELOAD)
+- Symptom on a colleague's PC: "Nothing was renamed - AutoCAD Core Console did not confirm the job (exit 0)".
+  The job LISP is written to a temp folder, which AutoCAD does not trust. With SECURELOAD = 1 (the default)
+  the Core Console silently refuses to `(load)` it, then QSAVEs an unchanged drawing and exits 0.
+- `core_console_script(lsp, work)` (used by every Core Console job: rename / recolor, labels, openings) adds
+  the temp folder to TRUSTEDPATHS and sets SECURELOAD 0 for the load only, then restores both. They are
+  per-user settings and are always put back.
+- `run_acad_labels` now goes through `run_acad_lisp` (one runner).
+- When a job does not confirm, `console_hint()` says why from the console output:
+  - no output = Core Console did not start / not full AutoCAD;
+  - untrusted / secureload = blocked by policy;
+  - locked / read-only drawing;
+  - drawing not valid / newer DWG version;
+  - the LISP `error:` line.
+  It also shows the last lines. The full output of the last job is kept in
+  `%TEMP%\QS_CORE_console_last.txt` for support.
+- `APP_VERSION = "7.9"`.
+
+## v8.0 — Quantities run: live progress inside a drawing, real Stop, no empty Excel
+- Symptom: a big drawing "loads and does nothing" (Processed 0 for a minute), and Stop then writes an empty
+  Excel.
+  Cause:
+  - one large DWG (e.g. 29 MB, 30k ACIS regions) spends minutes converting, reading and measuring;
+  - the UI only showed "Running…";
+  - Stop was only checked between objects, so it could not end the conversion;
+  - an Excel was written even with 0 finished drawings.
+- `process_file(..., progress=)` reports `open` (converting / reading), `read` (from `_open_doc` via
+  `timing["prog"]`) and `measure` i / ~N objects every 200 objects. In thread runs `App._fprog` rate-limits
+  it into the queue (`fprog`).
+  - The tree row and the footer show the stage, the count and the elapsed time, with a note for drawings
+    ≥ 15 MB.
+  - The bar and % move inside the drawing.
+  - `run_pool` waits with a 1 s timeout and sends a `beat` (elapsed) for each running drawing.
+- `Converter.to_dxf` uses Popen + poll instead of `subprocess.run`:
+  - `conv.stop` (the run's stop event) kills the converter at once;
+  - the timeout kills it with a clear message;
+  - stderr goes to a file, so a full pipe can't hang it.
+  - `__getstate__` drops the Event, so process pools still pickle the converter.
+- Stop before any drawing finished → `stopped_empty`: "Stopped - nothing was extracted, no Excel written" and
+  no workbook. Partial results are still exported when at least one drawing finished.
+- `APP_VERSION = "8.0"`.
+
+## v8.1 — The real cause of the endless "Measuring": ezdxf ACIS lookup was O(n²)
+- py-spy on a 25,000-region drawing (real ASM SAB blobs) showed every REGION waiting in
+  `ezdxf.sections.acdsdata.AcDsDataSection.find_acis_record`. That function scans ALL the ACIS records of
+  the ACDSDATA section to find one entity's data, so the time grows with the square of the region count:
+  0 → 5,000 regions took 95 s, 5,000 → 10,000 took 257 s, and the whole drawing would take ~30+ minutes.
+- `_patch_acds_index()` (run at import, so spawned workers get it too) replaces it with a handle → record dict.
+  It is built once per document and rebuilt when the record count changes (new / deleted ACIS data). It
+  returns the same record as before (the first match).
+- Same 25k-region drawing, 78 Data Extraction columns: **35 s in total** (read 4 s, measure ~31 s), area
+  unchanged. It also speeds up every other place that reads ACIS from a DXF / converted DWG: Facade takeoff
+  from file, previews, openings, labels.
+- `APP_VERSION = "8.1"`.
+
+## v8.2 — Welcome screen redesign (blueprint intelligence · digital construction)
+- `WelcomeSplash` was rewritten. The App-facing API is unchanged: `WelcomeSplash(app, replay=False)`,
+  `.step(text)`, `.ready(done_cb)`, `.close()`. Start-up order, the `show_welcome` setting and Settings ›
+  "Show it now" are also unchanged.
+- **Layout** (1080 × 620 design size, scaled to 80 % of the screen, 0.62-1.2×):
+  - left: logo + wordmark, greeting, "ONE TOOLSET. ONE WORKFLOW.", "Takeoff • BOQ • Automation • AI", a short
+    description, and **OPEN WORKSPACE →**;
+  - right: an isometric podium + tower wireframe on a blueprint grid that fades towards the copy;
+  - bottom: version, the real start-up status, a "Show at startup" check and the signature.
+  - Greeting: "Welcome back, {user}", or "Welcome to QS CORE" when the user name is missing or generic
+    (user / admin / root / owner / PC brand names…).
+- **Signature animation** (time-based, ~2.6 s, `ease_out`):
+  - grid fade 0-0.45 s;
+  - building lines draw in order — hidden edges dashed, then edges, floor lines and mullions — 0.25-1.6 s;
+  - dimension lines W / D / H, level marks L01-L10 and two snapped measurement points 1.45-1.95 s;
+  - logo 1.55 s, greeting / tagline / text 1.75-2.4 s (8 px rise);
+  - button 2.15-2.55 s;
+  - then one quiet scan line over the building, every 9 s (none with reduced motion).
+  - There are no numbers on the drawing (no made-up quantities), no emoji, helmet, rebar or rotating squares.
+  - The clock advances by at most 50 ms per frame, so the main window building behind the splash pauses the
+    intro instead of skipping it.
+- **Interaction**:
+  - a click on the screen or Space/Esc finishes the intro at once; Enter / the button opens the workspace;
+  - Tab toggles a dashed cyan focus ring on the button;
+  - the button has hover (lighter amber + cyan border) and pressed (darker, text down 1 px) states.
+  - Auto-open 5 s after the workspace is ready (8 s when replayed), unless the mouse is moving over the screen.
+- **Status** is real: the app's `step()` texts with a pulsing amber dot, then "Workspace ready · DWG engine:
+  <name>" (green), or "DWG engine not set up yet (Settings)" (amber). There are no percentages.
+- Reduced motion (Windows animation effects off, or Animations unticked) shows the final screen at once.
+- Measured: tick 0.8-1.0 ms on average at 1366×768, 1600×900 and 1920×1080; the screen closes in ~0.45 s.
+- `APP_VERSION = "8.2"`.
+
+## v8.3 — Scan current CAD: no more "AutoCAD did not start the reading routine"
+- Symptom: "No regions were read - AutoCAD did not start the reading routine". QS CORE sends
+  `(load "qs_regdump.lsp")` through `SendCommand`, and some PCs never run it: a command still active, a
+  dialog open, the LISP blocked by a SECURELOAD / Trusted Locations policy, or the command line not taking input.
+- Before sending, `CMDACTIVE` is checked; if a command is running, Esc Esc cancels it.
+- **Plan B `com_region_read(doc, s, step, stop)`**: if the routine has not started within 20 s (was: an
+  error after 45 s), the queued load is cancelled and the REGIONs are read straight through COM.
+  - It uses a selection set with the filter REGION + Model (0 / 410).
+  - Per region it reads Handle, Layer, Material (BYLAYER → the layer's material), Hyperlinks(0) URL and
+    description (else PE_URL XData), ZPARENT XData, Area, Perimeter, Normal and GetBoundingBox.
+  - It writes the same text as QSREGDUMP, so `parse_region_dump` and everything after it are unchanged.
+  - SURFACE objects are only counted (S line), because their area needs the THICKEN routine.
+  - Progress and ETA show in the footer; Stop works.
+  - It is slower than the LISP (every property is a call into AutoCAD) but does not depend on the command line.
+- Tested with a mock COM document: R lines, BYLAYER material, hyperlink number, and an opening inheriting the
+  wall number through ZPARENT.
+- `APP_VERSION = "8.3"`.
+
+## v8.4 — Facade Takeoff: read → choose → export (no automatic Excel)
+- Before: every read (Scan current CAD / ticked drawings / Data Extraction) wrote the Excel straight away.
+  "Select layers / materials" only became usable afterwards and rewrote that file.
+- Now the left panel ends with three numbered steps:
+  **① Read the regions** (Scan current CAD · ticked drawings · Data Extraction) → **② Choose what goes to the
+  Excel** (🎯 Select layers / materials…, enabled after the read) → **③ Export** (📊 Export Excel, accent).
+  - The read fills the table and the CAD preview, and the info line says "not exported yet".
+  - Apply in the selection dialog only updates the table and preview. It rewrites the Excel only if one was
+    already exported in this session (the button then says "Apply & update the Excel").
+  - `_t3_export()`: writes to "Excel file" (a folder → Facade_Takeoff_<date>.xlsx, blank → Save As). If the file
+    is open in Excel, a dated copy is written next to it. The summary message is rebuilt from the current
+    selection (`_t3_after_export`).
+- New option "Export right after reading (skip step ②)" (`facade_auto_export`, default off) keeps the old
+  behaviour.
+- Tested: after the read no file, the selection (one layer off) leaves the file unwritten, then Export writes one
+  file with the selected 100 of 120 regions and the message counts match.
+- `APP_VERSION = "8.4"`.
+
+## v8.5 — Shares as Excel formulas · tolerant share parsing · missing numbers explained · smoother material renaming
+- **"(no split)" although the material has @**: `parse_split` used to reject a material if one share had no %
+  ('Power-65%@Tawazun-0%@Ammar-0' → whole material "(no split)"). It also rejected a missing @
+  ('Tawazun-0%Ammar-40%'). It now accepts:
+  - a share without % (= that number);
+  - a % followed directly by a name (the delimiter is inserted);
+  - spaces;
+  - any delimiter (`SPLIT_DELIM`, option "Share delimiter" on Facade Takeoff ②, saved as `share_delimiter`).
+- **Excel**: Detail has a new last column **Shares (text) ✎**, the normalised split, e.g.
+  `Power-0%@Tawazun-40%@Ammar-0%` or `(no split)-100%` (yellow, editable).
+  - Every Subcontractor k / Sub k % column is a formula that splits that text at Rules!B10 (the delimiter):
+    name = text before the last '-', % = the number after it.
+  - Sub k Qty = Net × N(%).
+  - Summary SUMIFs read those formula results, so editing a Shares text cell re-splits the line live.
+  - Checked with LibreOffice recalculation: names, %, quantities and the Summary are correct, including
+    'Al-Rajhi-50%@B-50%' (a dash in the name).
+- **Missing hyperlink numbers** (`number_gaps`) are now computed over everything read, not only the selected
+  layers / materials. The Summary has two lists:
+  - "not found in the drawing (no region carries them - check ZLABEL)";
+  - "in the drawing but left out by the layer / material selection".
+  The Log says the same.
+- **Material renaming (Subcontractor Materials)**:
+  - inline editing: Enter / Tab / ↓ save and open the next row's editor, ↑ goes to the previous one, Esc
+    cancels, Enter / F2 on a selected row starts editing;
+  - refreshing keeps the scroll position and the selection;
+  - an empty name goes back to the automatic name.
+  - New **From → To** rules (text replacements applied live to every listed name, e.g. `@Ammar-0` →
+    `@Ammar-0%`), with Add / Remove; they are saved in the settings (`mat_from_to`). A name you typed
+    yourself is not changed by the rules.
+- `APP_VERSION = "8.5"`.
+
+## v8.6 — 3D preview: AutoCAD-like navigation, selection with a data card
+- Mouse, like AutoCAD:
+  - wheel = zoom;
+  - **middle drag = pan**, **Shift + middle drag = orbit** (no Tilt / Orbit buttons needed);
+  - right drag / Shift + left drag / Shift + wheel = orbit;
+  - Ctrl + left drag = pan (touch-pads), Alt + wheel = tilt.
+- Selection (`_selset`):
+  - left click = one region;
+  - left drag → = **window** (completely inside, solid box), ← = **crossing** (touching, dashed box);
+  - Ctrl / Shift + click / drag = add / remove;
+  - **double-click a region = every region with its hyperlink number** (wall + openings + borders),
+    double-click on empty space = fit;
+  - Ctrl+A = all, **Esc = clear**, **Ctrl+C = the selected regions as tab-separated lines** for Excel.
+  - `_box_pick` tests the projected corners with numpy, the same arrays as the drawing.
+- Data card (top-right, `_sel_paint`):
+  - one region: No. (and how many regions share it), Type, Layer, Material, Facade, Handle, Area, Rule,
+    + / − / net, Split;
+  - several: count per type, the number ranges, the top layers, Σ area and + / − / net.
+  - The selection stays highlighted while you pan / zoom / orbit; a new takeoff clears it.
+- Facade Takeoff ①: the Data Extraction button is now "From an AutoCAD Data Extraction table…", with a note
+  saying it is only for when AutoCAD is not available (it reads the DATAEXTRACTION Excel / CSV you exported).
+- `APP_VERSION = "8.6"`.
+
+## v8.7 — Ideas from Spotter Takeoff Studio: floors · zones · units check · Checks sheet · take-off review
+New code lives in two side modules next to the main file (the V6 file only calls them), both pure Python
+and covered by `QS_AI_Takeoff/tests/test_qs_core_quality.py`:
+- `qs_quality.py` - floor / discipline from names, units check, zones. `build_dist.py` and
+  `build_source_zip.py` copy it (and `qs_spotter.py`) next to QS CORE.
+- `qs_spotter.py` - reads a Spotter take-off workbook (Take-off, Checks, Zone x Floor sheets, read-only, cached
+  values; the Elements sheet is never loaded).
+
+**Quantities › Floors · zones · units check** (new section under *What to extract*; saved in the config):
+- *Floor & discipline from the file / folder name* (on by default):
+  - `Arch_L01.dwg` → Level 01, `GF` → Ground Floor, `B1` → Basement 01, `First Floor Plan` → Level 01, `1F`,
+    `Roof`, `LG`, `Mezz`; revision tokens (`Rev B1`) are ignored; the folder is used when the name has none.
+  - Optional rules first: `*_P1_* = Podium 1; *GF* = Ground Floor`.
+  - Discipline from codes in the name (AR, ID, ST, MEP, PL, FP, LS, FC…, or an `A-101` sheet number).
+- *Zone layers* (wildcards): closed polylines / circles on those layers are zones, named by the TEXT / MTEXT
+  inside (else the layer name, numbered). Each object gets the smallest zone that holds its centre, or
+  `(outside zones)`. Objects on the zone layers are left out of the quantities (reference geometry; counted
+  in Checks as INFO).
+- *Zones drawing* (optional): one key plan for every drawing, same coordinates. Read once per run on the runner
+  thread (`load_zones_file`), kept in metres in `s["zones_ext"]`, scaled to each drawing's unit. If none of its
+  outlines is on the zone layers, every closed outline is used.
+- *Units check* (`Fix when sure + flag` / `Flag only` / `Off`), in `drawing_quality()` before measuring:
+  - size of what is drawn = 2 × the 90th percentile of the distance to the median of cheap object locations
+    (`sample_points`, no geometry), so up to 10 % stray objects do not matter; `$EXTMIN/$EXTMAX` if too few;
+  - believable plan / elevation = 5 m … 5 km;
+  - **fixed** only when sure: wider than 50 km (millimetres read as metres), or the header's own
+    `$MEASUREMENT` (metric / imperial) disagrees with the declared unit (the hotel plan declared *Inches* but
+    drawn in metres); a too-small drawing could be a detail, so it is only **flagged** (Suspect);
+  - user override units are never touched. Every decision: Units Source / By File / Log / Checks.
+- New Data Extraction columns Floor / Discipline / Zone (category *Location*, not in the column picker: added by
+  `_run_columns` when the options are on) and breakdown groups Floor / Discipline / Zone (`GROUP_PROPS`,
+  `LOCATION_PROPS`; their sheets are skipped when nothing was found).
+
+**Excel** (`write_workbook`):
+- **Checks** (2nd sheet, `write_checks_sheet`): 1. Area and Total length in Data Extraction / By File / By Layer /
+  Zone x Floor / Summary with the largest difference and OK / CHECK (all formulas); 2. drawings not processed,
+  no objects, units fixed / to check, no floor, objects / area outside every zone (formulas on By File / Data
+  Extraction), XREFs not loaded, OFF / FROZEN objects, invalid geometry, zone-layer objects; 3. the list of drawings
+  to look at (`quality_issues`).
+- **Zone x Floor** (3rd sheet, `write_zone_floor_sheet`): area, length and object count of every zone on every
+  floor as SUMIFS / COUNTIFS on Data Extraction, with a *Layer filter* and an *Object type filter* cell
+  (wildcards). Layout is fixed (block = group row, header, zones, total; one blank row) because Checks points at
+  its grand totals before the sheet is written (`defer=True`).
+- Summary row 4 = the warning line (`quality_warnings`) - the KPI rows stay at B5…B15 (Checks reads B11 / B14).
+- By File gets Floor, Discipline, Zones, Units Check, Units Check Note at the end (totals columns unchanged).
+- Settings sheet lists the new options.
+- Drawing list: the Units column shows `⚠ fixed` / `⚠ check`; the Log adds a units line and the floor / zones line.
+
+**Navisworks page**
+- The bundled add-in is **Spotter Takeoff Studio v3.58** (`navisworks_addins/PointSpotter`, same folder / DLL name
+  so installs and `%APPDATA%\PointSpotter` data carry over) with both floor take-off guide PDFs (Help buttons).
+- Tab *Spotter Studio* (renamed) + new tab **Take-off Review** (`_build_spotter_review`): open a take-off Excel
+  (recent list in `cfg["spotter_recent"]`), filters (zone, floor, unit, CSI division, search with * ?, only the
+  lines to look at), KPI cards, bar chart by division / zone / floor / section / category / material (click a bar
+  = filter), the add-in's own Checks, the lines table, and *Export view to Excel* (lines + totals per unit as
+  SUMIF formulas + source). Reading runs on `_bg`.
+- `APP_VERSION = "8.7"`.
+
+## v8.8 — Optimize (same results, measured on a 150,000-object / 48-zone drawing)
+Every change returns identical records / totals (checked object by object against v8.7):
+- **Record building** (`process_file › make_rec`): the row tuple is built with `tuple(map(d.get, cols))` (C speed)
+  instead of a generator; `object_fields(..., general, per_type)` skips a whole block when none of its columns
+  is exported (`GENERAL_FIELDS`, `TYPE_FIELDS`); `_rd` / `_put_xyz` have a float fast path.
+  → quantity-only columns **8.7 s → 5.7 s (×1.5)**; all columns ×1.06–1.09.
+- **Group totals**: only the groups in use are summed (Floor / Discipline only with floors on, Zone only with
+  zones); no throw-away list per object.
+- **Zones** (`qs_quality.ZoneIndex`): zones bucketed on a 64 × 64 grid, smallest first → 3× faster lookups,
+  same answer as `zone_of` (test). `zones_from_doc` filters by type first and matches each layer name once;
+  `sample_points` indexes every n-th object instead of walking them all.
+- **Excel writer**: one cached style per (font, fill, format, alignment, border) - keyed by value, never by
+  `id()`; `lxml` added to the requirements (openpyxl uses it automatically): 150,000-row export
+  **91 s → 71 s**. The rest is openpyxl itself; for very large sets the CSV option stays the fastest.
+- **Zone x Floor**: `IF(AND($B$3="*",$B$4="*"), SUMIFS(zone, floor), SUMIFS(zone, floor, layer, type))` - with the
+  filters at * (the default) Excel scans 2 columns instead of 4 on every recalculation.
+- `APP_VERSION = "8.8"`.
+
+## v8.9 — 2D Takeoff › 〰 Strip Take-off (linear finishes drawn inside blocks)
+GRG cornices, skirting, coving, shadow gaps, LED profiles, bulkhead edges… drawn as edge lines, thin hatches or
+exploded hatch patterns inside room blocks → clean **orthogonal LWPOLYLINES** on the **inner / outer edge or
+centre** of the drawn strip, room **name-number in the Material**, legend for **Select Similar**, Excel per room.
+- New modules next to this file (V6 only wires them - see note 5 "V6 is a monolith"):
+  - `qs_strip_takeoff.py` - engine, no Tk / COM. `StripParams` holds every variable (mm, auto-scaled by
+    `$INSUNITS`); `run(doc, params)` adds the runs / legend / tags to the doc; `write_excel(path, results)`
+    (Summary · Rooms · Runs, live SUMIFS, no signature). Also a CLI: `python qs_strip_takeoff.py in.dxf out.dxf --xlsx …`.
+  - `qs_strip_page.py` - `StripPageMixin`: the page (`_build_strip_page`), presets (built-in + user, kept in
+    the cfg as `strip_presets_json`), `_run_strip` worker (posts `tool_prog` / `tool_done`), `_strip_done`.
+- Pipeline per block definition (cached): instances = first insert whose definition holds the strip layer
+  (nested strip geometry flattened, any depth, mirror / rotation / scale from `matrix44`) → raster + merge
+  (`merge_radius`) → Zhang-Suen skeleton (`skeletonize_np`: numpy port of scikit-image's LUT, identical pixels,
+  no new package) → snap to the block's principal directions (no slopes / chamfers) → the two strip edges per
+  segment (`strip_width_min/max`, mixed widths per block) → inner = shorter edge path, outer = longer, centre →
+  corners by intersection, free ends to the real strip end, T-junction ends snapped, closed loops closed.
+- Room labels: name text (TEXT/MTEXT on `name_layers`) inside the run outline (+`label_search`) closest to its
+  centre; number = nearest text on `no_layers` matching `no_regex`; Material = `material_template`
+  (`{name}-{no}`). Suites tagged in two zones keep one Material (listed in Checks).
+- Output: `_STRIP` copy (or overwrite + `_BAK`); DWG written back through ODA, otherwise a `_STRIP.dxf`.
+- Wiring in V6: `class App(StripPageMixin, tk.Tk)`; `_build_tools_tab` → `self._build_strip_page(tn)`;
+  `_on_tool_done` routes `"strip"`; `btn_strip` in `_busy_tools`; guide text "Strip Take-off". If the two files
+  are missing QS CORE still starts and the tab says why.
+- Validated on Raffles Diriyah GRG-C01: Level 01 **1,480.33 m** (75 room blocks), Ground **967.11 m**
+  (52 rooms, Material TSK-068 …); same floor outer 971.75 m, centre 969.49 m.
+- Tests: `QS_AI_Takeoff/tests/test_strip_takeoff.py` (synthetic rotated + mirrored room: inner 13,000 /
+  centre 13,050 / outer 13,100 mm, Material, orthogonality, legend swatch, skeleton).
+- `APP_VERSION = "8.9"`.
+
+## v8.9 - Windows executable (QS_CORE.exe)
+- **Build:** double-click `BUILD_EXE.bat` (uses `.venv` if present, else `py -3.12`, else `python`). It installs PyInstaller +
+  `requirements-runtime.txt`, runs `QS_CORE.spec`, and writes `dist\QS_CORE\` + `dist\QS_CORE_v<ver>_win64.zip`.
+- **Layout:** `QS_CORE.exe` (QS CORE icon from `config\qs_core.ico`, version info from `APP_VERSION`, no console) ·
+  `_internal\` (Python runtime + packages) · `app\` (the .py sources, QS_AI_Takeoff with config/LISP/logs/output, add-ins).
+  Keep the three together; copy the whole `QS_CORE` folder (or the zip) to other PCs - no Python needed there.
+- **Entry point:** `QS_CORE_exe.py`. The app modules are analysed (so every dependency is bundled) and then removed from the
+  archive: they run from `app\` as normal files, so every `__file__`-based path keeps working and config stays writable.
+  Bug fixes can be dropped into `app\` without rebuilding, unless they add a new package.
+- **Walls & Rooms in the exe:** `_run_qs_pp` starts `QS_CORE.exe --walls-rooms <main.py> ...` instead of `pythonw main.py`.
+  Process pools (spawn) work through `multiprocessing.freeze_support()` in the launcher.
+- No console: prints/tracebacks go to `app\QS_AI_Takeoff\logs\qs_core_exe.log` / `walls_rooms_exe.log`; a start-up
+  crash shows a message box.
+- Not bundled (optional imports): `cv2`, `scipy` (FF&E tag OCR extras). Shipped `project_rules.json` has personal paths cleared.
+- Logo: header mark top-left (`draw_logo`), title-bar/taskbar icon (`iconbitmap` -> `qs_core.ico`), exe file icon (spec).

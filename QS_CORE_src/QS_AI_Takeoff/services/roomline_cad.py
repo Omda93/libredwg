@@ -65,17 +65,20 @@ def _ensure_layer(doc, retry, name, aci, cache):
 
 
 def draw_com(rooms, layer, aci, width_mm=0.0, unit_to_m=0.001, material=True, replace=False,
-             layer_mode="single", prefix="", number=False, start=1, order="table"):
+             layer_mode="single", prefix="", number=False, start=1, order="table", number_text=False,
+             text_mm=250.0):
     """Draw every ring of every room as a closed LWPOLYLINE with a global WIDTH (not a lineweight).
 
     layer_mode 'single' puts all rooms on `layer`; 'per_room' puts each room on prefix + room name.
     material=True: the room name becomes the polyline's Material (created if needed).
     number=True: each room gets a number (start, order) written to the polyline THICKNESS - it shows in
     DATAEXTRACTION as 'Thickness'. Holes (column outlines) carry the number of their room.
-    Returns [{"handle", "room", "layer", "number"}] - one entry per polyline."""
+    number_text=True: the same number is also written as a TEXT (middle-centre, height text_mm real mm) at the
+    point deepest inside the room, on the room's layer.
+    Returns [{"handle", "room", "layer", "number", "kind"}] - kind "polyline" or "text"."""
     import pythoncom
     import win32com.client
-    from engine.room_output import plan
+    from engine.room_output import label_point, plan, text_height_units
     doc, retry = _doc()
     steps = plan(rooms, layer, layer_mode, prefix, number, start, order)
     layers = {}
@@ -98,6 +101,7 @@ def draw_com(rooms, layer, aci, width_mm=0.0, unit_to_m=0.001, material=True, re
                     continue
             made_mats.add(name)
     width = _width_units(width_mm, unit_to_m)
+    th = text_height_units(text_mm, unit_to_m)
     prev = retry(lambda: doc.ActiveLayer)
     ms = retry(lambda: doc.ModelSpace)
     out, active = [], None
@@ -123,7 +127,21 @@ def draw_com(rooms, layer, aci, width_mm=0.0, unit_to_m=0.001, material=True, re
                         pass
                 if no is not None:
                     retry(lambda: _put(pl, "Thickness", float(no)))
-                out.append({"handle": str(retry(lambda: pl.Handle)), "room": r, "layer": lay, "number": no})
+                out.append({"handle": str(retry(lambda: pl.Handle)), "room": r, "layer": lay, "number": no,
+                            "kind": "polyline"})
+            if number_text and no is not None and th > 0:
+                x, y = label_point(r)
+                pt = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [x, y, 0.0])
+                t = retry(lambda: ms.AddText(str(no), pt, th))
+                try:
+                    retry(lambda: _put(t, "Alignment", 10))            # acAlignmentMiddleCenter
+                    retry(lambda: _put(t, "TextAlignmentPoint", pt))
+                except Exception:  # noqa: BLE001 - left-aligned text is still correct
+                    pass
+                if str(retry(lambda: t.Layer)).upper() != lay.upper():
+                    retry(lambda: _put(t, "Layer", lay))
+                out.append({"handle": str(retry(lambda: t.Handle)), "room": r, "layer": lay, "number": no,
+                            "kind": "text"})
     finally:
         try:
             retry(lambda: _put(doc, "ActiveLayer", prev))
@@ -160,14 +178,19 @@ def move_to_layer(handles, layer, aci=None) -> int:
     return n
 
 
-def set_numbers(handle_numbers) -> int:
-    """Write {handle: number} to the polyline THICKNESS. Returns how many entities were updated."""
+def set_numbers(handle_numbers, texts=()) -> int:
+    """Write {handle: number}: polylines get it in THICKNESS, the handles listed in `texts` (number texts)
+    get it as their text. Returns how many entities were updated."""
     doc, retry = _doc()
+    texts = set(texts)
     n = 0
     for h, no in handle_numbers.items():
         try:
             ent = retry(lambda: doc.HandleToObject(h))
-            retry(lambda: _put(ent, "Thickness", float(no)))
+            if h in texts:
+                retry(lambda: _put(ent, "TextString", str(no)))
+            else:
+                retry(lambda: _put(ent, "Thickness", float(no)))
             n += 1
         except Exception:  # noqa: BLE001 - erased by the user
             pass
@@ -191,6 +214,17 @@ def erase_layer_polylines(doc, retry, layer) -> int:
         n = int(retry(lambda: ss.Count))
         if n:
             retry(lambda: ss.Erase())
+        retry(lambda: ss.Clear())                                # room-number texts of the previous run:
+        fd = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_VARIANT, ["TEXT", layer, "Model"])
+        retry(lambda: ss.Select(5, None, None, ft, fd))          # only TEXTs that are a bare number
+        for i in range(int(retry(lambda: ss.Count)) - 1, -1, -1):
+            try:
+                t = retry(lambda: ss.Item(i))
+                if str(retry(lambda: t.TextString)).strip().lstrip("-").isdigit():
+                    retry(lambda: t.Delete())
+                    n += 1
+            except Exception:  # noqa: BLE001
+                pass
         return n
     except Exception:  # noqa: BLE001
         return 0
@@ -214,10 +248,12 @@ def erase_handles(handles) -> int:
 
 
 def export_dxf(rooms, path, layer, aci, width_mm=0.0, unit_to_m=0.001, insunits=None, material=True,
-               layer_mode="single", prefix="", number=False, start=1, order="table"):
+               layer_mode="single", prefix="", number=False, start=1, order="table", number_text=False,
+               text_mm=250.0):
     """Same output as draw_com, written to a new DXF file. Returns the plan [(room, layer, number)]."""
     import ezdxf
-    from engine.room_output import plan
+    from ezdxf.enums import TextEntityAlignment
+    from engine.room_output import label_point, plan, text_height_units
     doc = ezdxf.new("R2013")
     if insunits:
         doc.header["$INSUNITS"] = int(insunits)
@@ -244,5 +280,9 @@ def export_dxf(rooms, path, layer, aci, width_mm=0.0, unit_to_m=0.001, insunits=
             attrs["material_handle"] = handles[mats[id(r)]]
         for pts in room_rings(r):
             msp.add_lwpolyline(pts, close=True, dxfattribs=attrs)
+        th = text_height_units(text_mm, unit_to_m)
+        if number_text and no is not None and th > 0:
+            msp.add_text(str(no), height=th, dxfattribs={"layer": lay}).set_placement(
+                label_point(r), align=TextEntityAlignment.MIDDLE_CENTER)
     doc.saveas(path)
     return steps

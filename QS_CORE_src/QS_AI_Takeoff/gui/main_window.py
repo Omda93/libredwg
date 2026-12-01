@@ -32,8 +32,16 @@ class MainWindow(tk.Tk):
         self.state = AppState()
         self._arranger = win_arrange.Arranger()
         self._build_header()
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        self.body = ttk.Frame(self)
+        self.body.pack(fill="both", expand=True, padx=(0, 8), pady=(8, 0))
+        self.rail = tk.Frame(self.body, width=210, bd=0)
+        self.rail.pack(side="left", fill="y", padx=(0, 10))
+        self.rail.pack_propagate(False)
+        st = ttk.Style(self)
+        st.layout("Flat.TNotebook.Tab", [])                # the step list on the left replaces the tab strip
+        st.configure("Flat.TNotebook", borderwidth=0, tabmargins=0, padding=0)
+        self.nb = ttk.Notebook(self.body, style="Flat.TNotebook")
+        self.nb.pack(side="left", fill="both", expand=True)
         self.dash = Dashboard(self.nb, self.state)
         self.setup = ProjectSetupScreen(self.nb, self.state)
         self.drawing = DrawingScreen(self.nb, self.state, on_detected=self.on_change)
@@ -55,9 +63,10 @@ class MainWindow(tk.Tk):
                      (self.rules, "Quantity Rules"), (self.qty, "Quantity Takeoff"), (self.export, "Excel Export"),
                      (self.audit, "Audit Log"), (self.settings, "Settings")):
             self.nb.add(w, text=t)
+        self._build_rail()
         # status bar + log are packed before the notebook so they always stay visible at the bottom
         bottom = ttk.Frame(self, padding=(8, 4))
-        bottom.pack(side="bottom", fill="x", before=self.nb)
+        bottom.pack(side="bottom", fill="x", before=self.body)
         self.sig = tk.Label(bottom, text="@MEmad", bd=0)                # the only signature: bottom-right
         self.sig.pack(side="right", padx=(12, 2))
         theme.on_change(lambda c: self.sig.configure(bg=c["bg"], fg=c["accent"], font=(c["font"], 9, "bold")))
@@ -68,7 +77,7 @@ class MainWindow(tk.Tk):
         self.log = tk.Text(self, height=6, state="disabled")
         theme.style_text(self.log)
         theme.on_change(self._paint_log_tags)
-        self.log.pack(side="bottom", fill="x", padx=8, before=self.nb)
+        self.log.pack(side="bottom", fill="x", padx=8, before=self.body)
         self.state.log("Application started.")
         self.acad = {"ok": False, "name": "", "path": "", "insunits": 0, "msg": "checking…"}
         self._acad_checking, self._acad_t = False, 0.0
@@ -76,6 +85,68 @@ class MainWindow(tk.Tk):
         self.after(700, self.check_acad)
         self.after(100, self.pump)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ------------------------------------------------------------ step list (one level of navigation)
+    STEPS = [("Start", [("dash", "🏠", "Overview"), ("setup", "⚙", "Project setup")]),
+             ("Plaster & paint  ·  wall faces", [("drawing", "1", "Scan & detect walls"),
+                                                ("wall_review", "2", "Check walls"),
+                                                ("open_review", "3", "Check openings"),
+                                                ("rules", "4", "Measurement rules"),
+                                                ("qty", "5", "Quantities"),
+                                                ("export", "6", "Excel export")]),
+             ("Floor & ceiling  ·  rooms", [("rooms", "▦", "Room boundaries")]),
+             ("More", [("audit", "📜", "Audit log"), ("settings", "🔧", "Layers & settings")])]
+
+    def _build_rail(self):
+        """Every screen is one click away in a grouped, numbered list - no tabs inside tabs."""
+        self._rail_rows = {}
+        for group, items in self.STEPS:
+            g = tk.Label(self.rail, text=group.upper(), anchor="w", bd=0, padx=14, pady=0)
+            g.pack(fill="x", pady=(14, 4))
+            self._rail_rows[("g", group)] = (g, None, None, None)
+            for attr, mark, text in items:
+                w = getattr(self, attr)
+                row = tk.Frame(self.rail, bd=0, cursor="hand2")
+                row.pack(fill="x", padx=8, pady=1)
+                bar = tk.Frame(row, width=4, bd=0)
+                bar.pack(side="left", fill="y")
+                badge = tk.Label(row, text=mark, width=3, bd=0, pady=6, cursor="hand2")
+                badge.pack(side="left", padx=(6, 2))
+                lab = tk.Label(row, text=text, anchor="w", bd=0, pady=6, cursor="hand2")
+                lab.pack(side="left", fill="x", expand=True)
+                for x in (row, bar, badge, lab):
+                    x.bind("<Button-1>", lambda e, w=w: self.nb.select(w))
+                    x.bind("<Enter>", lambda e, w=w: self._rail_hover(w))
+                    x.bind("<Leave>", lambda e: self._rail_hover(None))
+                self._rail_rows[str(w)] = (row, bar, badge, lab)
+        self._rail_hot = None
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self._paint_rail(), add="+")
+        theme.on_change(lambda c: self._paint_rail())
+
+    def _rail_hover(self, w):
+        self._rail_hot = str(w) if w is not None else None
+        self._paint_rail()
+
+    def _paint_rail(self):
+        c = theme.C
+        if not c or not hasattr(self, "_rail_rows"):
+            return
+        bg = c["panel"]
+        self.rail.configure(bg=bg)
+        cur = self.nb.select()
+        for key, (row, bar, badge, lab) in self._rail_rows.items():
+            if bar is None:
+                row.configure(bg=bg, fg=c["muted"], font=(c["font"], 8, "bold"))
+                continue
+            sel, hot = key == cur, key == self._rail_hot
+            rb = theme.blend(bg, c["accent"], .16) if sel else (theme.blend(bg, c["fg"], .07) if hot else bg)
+            row.configure(bg=rb)
+            bar.configure(bg=c["accent"] if sel else rb)
+            num = badge.cget("text").isdigit()
+            badge.configure(bg=(c["accent"] if sel else theme.blend(bg, c["fg"], .12)) if num else rb,
+                            fg=(c["on_accent"] if sel else c["fg"]) if num else (c["accent"] if sel else c["fg"]),
+                            font=(c["font"], 9, "bold"))
+            lab.configure(bg=rb, fg=c["accent"] if sel else c["fg"], font=(c["font"], 10, "bold" if sel else "normal"))
 
     # ------------------------------------------------------------ V6-style header
     def _build_header(self):
@@ -342,8 +413,54 @@ class MainWindow(tk.Tk):
         p = str(m.get("path") or "")
         if p.lower().endswith((".dwg", ".dxf")) and self.state.project.rules.get("follow_open_drawing", True):
             self.link_drawing(p, int(m.get("insunits", 0) or 0))
+        self._check_units()
         self.rooms.on_scan()
         self.dash.refresh()
+
+    def _check_units(self):
+        """$INSUNITS is often wrong (a millimetre plan saved as metres makes every tolerance 1000x too small:
+        doors never close, wall slivers become rooms). The wall thickness / text height / plan size of the
+        scan give the real unit - switch to it and say why."""
+        scan = self.state.scan or {}
+        if not scan.get("lines"):
+            return
+        from engine.units import guess_unit_to_m
+        from services.block_expander import expand_scan
+        r = self.state.project.rules
+        try:
+            s = expand_scan(scan)
+            g = guess_unit_to_m(s.get("lines", []), float(r.get("unit_to_m") or 0.001), s.get("texts", []))
+        except Exception as e:  # noqa: BLE001 - the check is advisory
+            self.state.log(f"Unit check skipped: {e}")
+            return
+        scan.setdefault("meta", {})["unit_check"] = g
+        if g["declared_ok"]:
+            return
+        from engine.geometry import INSUNITS_TO_M
+        r["unit_to_m"] = g["unit_to_m"]
+        r["insunits_expected"] = next((k for k, v in INSUNITS_TO_M.items() if abs(v - g["unit_to_m"]) < 1e-12),
+                                      r.get("insunits_expected"))
+        try:
+            self.state.project.save()
+            self.setup.sync_from_rules("Units corrected from the geometry: " + g["name"])
+        except Exception:  # noqa: BLE001
+            pass
+        self.state.log("WARNING units corrected: " + g["reason"])
+        self.status.configure(text=f"⚠ Units corrected to {g['name'].lower()} - see the log")
+        import os
+        key = os.path.normcase(str(scan.get("meta", {}).get("path") or ""))
+        seen = r.setdefault("unit_fixes", {})
+        if seen.get(key) == g["unit_to_m"]:               # told once for this drawing - no popup on rescans
+            return
+        seen[key] = g["unit_to_m"]
+        try:
+            self.state.project.save()
+        except Exception:  # noqa: BLE001
+            pass
+        messagebox.showwarning("Drawing units corrected",
+                               g["reason"] + f"\n\nThe takeoff now uses {g['name'].lower()} "
+                               f"(1 unit = {g['unit_to_m']:g} m). If this is wrong, change it on Project Setup.",
+                               parent=self)
 
     def _detect_walls_then_calc(self):
         """Quantity Takeoff > Calculate without a wall detection: run it now (with the wall + column layers

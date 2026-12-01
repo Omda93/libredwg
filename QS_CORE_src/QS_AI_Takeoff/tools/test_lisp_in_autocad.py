@@ -6,9 +6,7 @@ Steps: open copy -> load qs_scan.lsp -> QS_SCAN (Enter = all) -> compare JSON wi
         -> (qs:purge-all) -> verify source entity count unchanged.
 Usage: python tools/test_lisp_in_autocad.py [ProgID]
 """
-import json
 import os
-import shutil
 import sys
 import time
 

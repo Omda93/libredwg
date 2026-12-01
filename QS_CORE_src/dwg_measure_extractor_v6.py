@@ -51,6 +51,64 @@ except Exception:  # pragma: no cover
     ezdxf = None
 
 try:
+    import qs_quality as QQ          # v8.7: floor / discipline from names, zones, units check (next to this file)
+except Exception:  # pragma: no cover
+    QQ = None
+
+try:
+    from qs_strip_page import StripPageMixin     # v8.9: 2D Takeoff › Strip Take-off (qs_strip_*.py next to this file)
+except Exception as _strip_ex:  # pragma: no cover
+    _STRIP_ERR = str(_strip_ex)
+
+    class StripPageMixin:                         # page shows why it is missing instead of breaking QS CORE
+        def _build_strip_page(self, tn):
+            pg = ttk.Frame(tn, style="Card.TFrame", padding=16)
+            tn.add(pg, text="  〰 Strip Take-off  ")
+            ttk.Label(pg, text="⚠ Strip take-off is not available: %s\n\nqs_strip_takeoff.py and qs_strip_page.py "
+                               "must be next to QS CORE." % _STRIP_ERR, style="Card.TLabel",
+                      justify="left").pack(anchor="w")
+
+        def _strip_done(self, payload):
+            self._busy_tools(False)
+
+
+
+def _patch_acds_index():
+    """ezdxf finds the ACIS data of a REGION / 3DSOLID (DXF 2013+, ACDSDATA section) by scanning ALL the ACIS
+    records for every entity - O(n²): a drawing with 25,000 regions spent 10+ minutes just looking them up
+    (5,000 regions 95 s, the next 5,000 257 s...). This adds a handle -> record index, built once per
+    document and rebuilt when records are added / removed."""
+    try:
+        from ezdxf.sections import acdsdata as _ad
+    except Exception:
+        return
+    cls = getattr(_ad, "AcDsDataSection", None)
+    if cls is None or getattr(cls, "_qs_indexed", False) or not hasattr(cls, "find_acis_record"):
+        return
+
+    def find_acis_record(self, handle):
+        n = len(self.entities)
+        idx = self.__dict__.get("_qs_idx")
+        if idx is None or self.__dict__.get("_qs_n") != n:
+            idx = {}
+            for rec in self.acdsrecords:
+                try:
+                    if _ad.is_acis_data(rec):
+                        h = _ad.acis_entity_handle(rec)
+                        if h and h not in idx:
+                            idx[h] = rec
+                except Exception:
+                    continue
+            self.__dict__["_qs_idx"], self.__dict__["_qs_n"] = idx, n
+        return idx.get(handle)
+    cls.find_acis_record = find_acis_record
+    cls._qs_indexed = True
+
+
+if ezdxf is not None:
+    _patch_acds_index()
+
+try:
     import openpyxl
 except Exception:  # pragma: no cover
     openpyxl = None
@@ -68,7 +126,7 @@ APP_TAGLINE = "THE ALL-IN-ONE QS PLATFORM"
 APP_MOTTO = "ONE TOOLSET. ONE WORKFLOW."
 APP_PILLARS = "Takeoff  •  BOQ  •  Automation  •  AI"
 MUSIC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "QS_AI_Takeoff", "config", "qs_track_core.mp3")
-APP_VERSION = "1.0"
+APP_VERSION = "8.9"            # shown in the window title and the footer - bump it with every shared build
 SIGNATURE = "@MEmad"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".dwg_measure_extractor.json")
 CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
@@ -160,8 +218,10 @@ TYPE_NAMES = {"LINE": "Line", "LWPOLYLINE": "Polyline", "POLYLINE": "Polyline", 
 QS_PROPS = ["Layer", "Object Type", "Color", "Linetype", "Lineweight", "Material", "Block Name",
             "Hatch Pattern", "Layout", "Closed", "Area (m²)", "Length (m)", "Volume (m³)"]
 NUMERIC_PROPS = {"Area (m²)", "Length (m)", "Volume (m³)"}
-GROUP_PROPS = ["Layer", "Material", "Object Type", "Color", "Block Name", "Linetype", "Lineweight", "Hatch Pattern"]
-DEFAULT_SHEETS = ["Layer", "Material", "Object Type", "Block Name"]
+GROUP_PROPS = ["Layer", "Material", "Object Type", "Color", "Block Name", "Linetype", "Lineweight", "Hatch Pattern",
+               "Floor", "Discipline", "Zone"]           # the last three: v8.7 Floors & zones (from names / zone layers)
+LOCATION_PROPS = ("Floor", "Discipline", "Zone")
+DEFAULT_SHEETS = ["Layer", "Material", "Object Type", "Block Name", "Floor", "Zone"]
 OPERATORS = ["= Equals", "<> Not Equal", "> Greater than", "< Less than", "* Wildcard Match"]
 ACI_NAMES = {1: "Red", 2: "Yellow", 3: "Green", 4: "Cyan", 5: "Blue", 6: "Magenta", 7: "White"}
 
@@ -294,6 +354,12 @@ class Converter:
         self.exe = exe
         self.timeout = int(timeout)
         self.cache_dir = cache_dir
+        self.stop = None                 # threading.Event: Stop kills a running conversion (thread runs only)
+
+    def __getstate__(self):              # process pools pickle the converter - an Event cannot travel
+        d = dict(self.__dict__)
+        d["stop"] = None
+        return d
 
     def _cache_path(self, src):
         if not self.cache_dir:
@@ -416,14 +482,32 @@ class Converter:
         else:                              # LibreDWG
             cmd = [self.exe, "-y", "-o", out, src_copy]
 
-        proc = subprocess.run(cmd, capture_output=True, timeout=self.timeout,
-                              creationflags=NO_WINDOW)
+        # Popen + poll (not run): Stop ends a long conversion at once instead of waiting for it
+        # (stderr goes to a file: a pipe nobody reads while polling could fill up and hang the converter)
+        errf = os.path.join(work, "converter_err.txt")
+        with open(errf, "wb") as eh:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=eh, creationflags=NO_WINDOW)
+            t0 = time.time()
+            while proc.poll() is None:
+                if self.stop is not None and self.stop.is_set():
+                    proc.kill()
+                    raise RuntimeError("Stopped by user")
+                if time.time() - t0 > self.timeout:
+                    proc.kill()
+                    raise RuntimeError("The DWG converter took longer than %d s (Settings › Timeout) - stopped" %
+                                       self.timeout)
+                time.sleep(0.25)
+        try:
+            with open(errf, "rb") as eh:
+                err_b = eh.read()
+        except OSError:
+            err_b = b""
         if not os.path.isfile(out) or os.path.getsize(out) == 0:
             # some ODA builds keep the original case of the extension
             alt = [p for p in glob.glob(os.path.join(out_dir, "*")) if p.lower().endswith(".dxf")]
             if alt:
                 return alt[0]
-            err = (proc.stderr or b"")[-300:].decode("utf-8", "ignore").strip()
+            err = err_b[-300:].decode("utf-8", "ignore").strip()
             raise RuntimeError("Converter produced no DXF (exit %s) %s" % (proc.returncode, err))
         return out
 
@@ -850,6 +934,7 @@ class PropResolver:
         self._hid = {}
         self._mat = {}
         self._laymat = {}
+        self.n_hidden = 0               # objects left out because their layer is OFF / FROZEN (v8.7 check)
 
     def hidden(self, layer):
         if self.skip_defpoints and layer.upper() == "DEFPOINTS":
@@ -862,6 +947,8 @@ class PropResolver:
                 self._hid[layer] = bool(lay.is_off() or lay.is_frozen())
             except Exception:
                 self._hid[layer] = False
+        if self._hid[layer]:
+            self.n_hidden += 1
         return self._hid[layer]
 
     def block_has_deep(self, name):
@@ -1090,6 +1177,8 @@ def _open_doc(path, s, conv, work_holder, timing=None):
         work_holder.append(safe_tempdir())
         dxf = conv.get_dxf(path, work_holder[-1])
         t1 = time.time()
+        if timing is not None and timing.get("prog"):
+            timing["prog"]("read", 0, 0)
         doc = read_dxf(dxf)
         if timing is not None:
             timing["convert"], timing["read"] = t1 - t0, time.time() - t1
@@ -1199,6 +1288,9 @@ COLUMNS = [
     ("name", "Name", "Identity", None),
     ("handle", "Handle", "Identity", None),
     ("dwg_units", "Drawing Units", "Identity", None),
+    ("floor", "Floor", "Location", None),                 # v8.7 - filled when Floors & zones is on
+    ("discipline", "Discipline", "Location", None),
+    ("zone", "Zone", "Location", None),
     ("layer", "Layer", "General", None),
     ("color", "Color", "General", None),
     ("linetype", "Linetype", "General", None),
@@ -1274,7 +1366,8 @@ COLUMNS = [
 ]
 COL_KEYS = [c[0] for c in COLUMNS]
 COL_INFO = {c[0]: c for c in COLUMNS}
-COL_CATEGORIES = ["Identity", "General", "Quantities", "Geometry", "Block", "Hatch", "Text"]
+COL_CATEGORIES = ["Identity", "Location", "General", "Quantities", "Geometry", "Block", "Hatch", "Text"]
+LOCATION_KEYS = ["floor", "discipline", "zone"]
 IDENTITY_KEYS = [c[0] for c in COLUMNS if c[2] == "Identity"]
 BBOX_KEYS = {"min_x", "min_y", "min_z", "max_x", "max_y", "max_z", "size_x", "size_y", "size_z"}
 # columns used to combine identical rows (everything descriptive, no per-object geometry)
@@ -1283,9 +1376,14 @@ COMBINE_KEYS = ["name", "layer", "color", "linetype", "ltscale", "lineweight", "
                 "block_def", "scale_x", "scale_y", "scale_z", "pattern_name", "pattern_type", "contents",
                 "text_height", "text_style", "dwg_units", "global_width", "radius", "diameter"]
 COMBINE_MODES = ["Per drawing", "Across all drawings", "Off"]
+TYPE_FIELDS = {c[0] for c in COLUMNS if c[2] in ("Geometry", "Block", "Hatch", "Text")}   # set by object_fields
+                                                                                       # per entity type
+
 
 
 def _rd(v, n=6):
+    if type(v) is float:                     # hot path (millions of calls): same result as round(float(v), n)
+        return round(v, n)
     try:
         return None if v is None else round(float(v), n)
     except (TypeError, ValueError):
@@ -1295,8 +1393,9 @@ def _rd(v, n=6):
 def _put_xyz(d, prefix, v):
     if v is None:
         return
-    v = Vec3(v)
-    d[prefix + "_x"], d[prefix + "_y"], d[prefix + "_z"] = _rd(v.x), _rd(v.y), _rd(v.z)
+    if type(v) is not Vec3:
+        v = Vec3(v)
+    d[prefix + "_x"], d[prefix + "_y"], d[prefix + "_z"] = round(v.x, 6), round(v.y, 6), round(v.z, 6)
 
 
 def transparency_str(e):
@@ -1322,24 +1421,32 @@ def plotstyle_str(e, res):
         return None
 
 
-def object_fields(e, t, f, res, meas_pts):
-    """All Data-Extraction properties of one entity (geometry in drawing units)."""
+GENERAL_FIELDS = {"ltscale", "plotstyle", "transparency", "thickness", "hyperlink", "hyperlink_desc"}
+
+
+def object_fields(e, t, f, res, meas_pts, general=True, per_type=True):
+    """All Data-Extraction properties of one entity (geometry in drawing units).
+    general / per_type = False skip a whole block when none of its columns is exported (same values for
+    the columns that are)."""
     dx = e.dxf
     d = {}
     # ---- general ------------------------------------------------------
-    try:
-        d["ltscale"] = _rd(dx.get("ltscale", 1.0), 4)
-        d["plotstyle"] = plotstyle_str(e, res)
-        d["transparency"] = transparency_str(e)
-        if dx.is_supported("thickness"):
-            d["thickness"] = _rd(dx.get("thickness", 0.0))
-        link, desc, loc = e.get_hyperlink()
-        if link or loc:
-            d["hyperlink"] = link + (("#" + loc) if loc else "")
-            d["hyperlink_desc"] = desc or None
-    except Exception:
-        pass
+    if general:
+        try:
+            d["ltscale"] = _rd(dx.get("ltscale", 1.0), 4)
+            d["plotstyle"] = plotstyle_str(e, res)
+            d["transparency"] = transparency_str(e)
+            if dx.is_supported("thickness"):
+                d["thickness"] = _rd(dx.get("thickness", 0.0))
+            link, desc, loc = e.get_hyperlink()
+            if link or loc:
+                d["hyperlink"] = link + (("#" + loc) if loc else "")
+                d["hyperlink_desc"] = desc or None
+        except Exception:
+            pass
     # ---- per type geometry ------------------------------------------------
+    if not per_type:
+        return d
     try:
         if t == "LINE":
             s, en = Vec3(dx.start), Vec3(dx.end)
@@ -1521,8 +1628,86 @@ def bbox_fields(e, t, d, meas_pts, res=None):
         pass
 
 
-def process_file(path, root, s, conv, stop_event=None, doc=None):
-    """Measure + extract one drawing. Returns (info dict, list of detail records)."""
+def drawing_quality(doc, s, info, f):
+    """v8.7 (ideas from Spotter Takeoff Studio) - before measuring one drawing:
+    * units check: is the declared unit believable for the size of what is drawn?  Fixed only when sure
+      (absurd size, or the header's own metric / imperial setting disagrees), otherwise flagged;
+    * floor + discipline read from the file / folder name (user rules first);
+    * zones = closed outlines on the zone layers of this drawing, else the zones drawing (stored in metres).
+    Fills info and returns (metres per drawing unit, zones in drawing units)."""
+    zones = []
+    if QQ is None:
+        return f, zones
+    mode = s.get("units_check", QQ.UNITS_CHECK_MODES[0])
+    if mode == "Off":
+        info["units_check"] = "Off"
+    elif str(info.get("units_source", "")).startswith("User override"):
+        info["units_check"], info["units_note"] = "User override", "units chosen in Units & precision"
+    else:
+        pts = QQ.sample_points(doc)
+        span = QQ.robust_span(pts) if len(pts) >= 3 else None
+        if span is None:
+            try:
+                span = QQ.header_span(doc.header.get("$EXTMIN"), doc.header.get("$EXTMAX"))
+            except Exception:
+                span = None
+        try:
+            meas = int(doc.header.get("$MEASUREMENT", -1))
+        except Exception:
+            meas = None
+        r = QQ.check_units(span, f, info["units"], mode, meas, info.get("units_source", ""))
+        info["units_check"], info["units_note"] = r["status"], r["note"]
+        if r["status"] == "Fixed":
+            info["units_source"] = "Units check: declared %s, read as %s" % (info["units"], r["label"])
+            info["units"], f = r["label"], r["factor"]
+    if s.get("floors_on"):
+        fl, order, src = QQ.floor_from_name(info["name"], info["subfolder"], s.get("floor_rules") or [])
+        info.update(floor=fl, floor_order=order, floor_source=src,
+                    discipline=QQ.discipline_from_name(info["name"], info["subfolder"]))
+    zp = s.get("zone_pats") or []
+    if zp:
+        try:
+            zones = QQ.zones_from_doc(doc, zp, flatten=max(0.05 / f, 1e-9))
+        except Exception:
+            zones = []
+        if zones:
+            info["zone_source"] = "Zone layers of the drawing"
+    if not zones and s.get("zones_ext"):
+        k = 1.0 / f                                     # zones drawing is kept in metres
+        zones = [QQ.make_zone(z["name"], z["layer"], [(x * k, y * k) for x, y in z["pts"]]) for z in s["zones_ext"]]
+        info["zone_source"] = "Zones drawing: %s" % s.get("zones_file_name", "")
+    info["zones"] = len(zones)
+    return f, zones
+
+
+def load_zones_file(path, s, conv):
+    """v8.7 - the zones drawing (one key plan for every drawing): closed outlines on the zone layers (all layers
+    when none are set), named by the text inside, returned in METRES so each drawing can scale them to its own
+    unit.  The declared unit goes through the same units check as the drawings."""
+    if QQ is None:
+        return [], "qs_quality.py is missing"
+    work = []
+    try:
+        doc, _eng = _open_doc(path, s, conv, work)
+        f, src, lbl = _units(doc, s)
+        info = dict(name=os.path.basename(path), subfolder="", units=lbl, units_source=src)
+        f, _z = drawing_quality(doc, dict(units_check=s.get("units_check", "Off")), info, f)
+        zones = QQ.zones_from_doc(doc, s.get("zone_pats") or ["*"], flatten=max(0.05 / f, 1e-9))
+        if not zones and s.get("zone_pats"):            # a key plan made only for zones: every closed outline
+            zones = QQ.zones_from_doc(doc, ["*"], flatten=max(0.05 / f, 1e-9))
+        out = [QQ.make_zone(z["name"], z["layer"], [(x * f, y * f) for x, y in z["pts"]]) for z in zones]
+        note = "%d zone(s) in %s (%s%s)" % (len(out), os.path.basename(path), info["units"],
+                                           ", units %s" % info["units_check"].lower()
+                                           if info.get("units_check") in ("Fixed", "Suspect") else "")
+        return out, note
+    finally:
+        for w in work:
+            shutil.rmtree(w, ignore_errors=True)
+
+
+def process_file(path, root, s, conv, stop_event=None, doc=None, progress=None):
+    """Measure + extract one drawing. Returns (info dict, list of detail records).
+    progress(stage, done, total): 'open' (converting / reading) · 'read' · 'measure' i of ~N objects."""
     t0 = time.time()
     info = blank_info(path, root, "Failed", "")
     recs = []
@@ -1530,7 +1715,9 @@ def process_file(path, root, s, conv, stop_event=None, doc=None):
     cols = s.get("columns") or COL_KEYS
     need_bbox = bool(BBOX_KEYS.intersection(cols)) or "loc_x" in cols
     try:
-        timing = {}
+        timing = {"prog": progress}
+        if progress:
+            progress("open", 0, 0)
         if doc is None:
             doc, info["engine"] = _open_doc(path, s, conv, work, timing)
         else:
@@ -1543,6 +1730,9 @@ def process_file(path, root, s, conv, stop_event=None, doc=None):
         except Exception:
             info["inventory"] = {}
         f, info["units_source"], info["units"] = _units(doc, s)
+        f, zones = drawing_quality(doc, s, info, f)
+        zidx = QQ.ZoneIndex(zones) if zones else None
+        loc = dict(floor=info["floor"] or None, discipline=info["discipline"] or None, zone=None)
         info["factor"] = f
         tol = max(float(s["tol_mm"]) / 1000.0 / f, 1e-9)
         close_tol = max(tol, 0.0005 / f)
@@ -1553,25 +1743,53 @@ def process_file(path, root, s, conv, stop_event=None, doc=None):
         geo_rules = any(r[0] in NUMERIC_PROPS or r[0] == "Closed" for r in rules)
         early = rules and not geo_rules
         unit_lbl = info["units"]
+        cols_a = list(cols) + ["attributes"]
+        want = set(cols)                      # the attributes slot is only read when "attributes" is a column
+        of_gen, of_type = bool(want & GENERAL_FIELDS), bool(want & TYPE_FIELDS)
 
         def make_rec(e, t, layer, block, handle, lname, props, closed, Lm, Am, Vm, Sm, note, centre, mpts):
-            d = object_fields(e, t, None, res, mpts)
+            d = object_fields(e, t, None, res, mpts, of_gen, of_type)
             d.update(subfolder=sub, drawing=name, layout=lname, name=props["Object Type"], handle=handle,
                      dwg_units=unit_lbl, layer=layer, color=props["Color"], linetype=props["Linetype"],
                      lineweight=props["Lineweight"], material=props["Material"],
                      block=(block or None) if t != "INSERT" else None,
-                     closed="Yes" if closed else "No", length=Lm, area=Am, volume=Vm, surface=Sm, note=note or None)
+                     closed="Yes" if closed else "No", length=Lm, area=Am, volume=Vm, surface=Sm, note=note or None,
+                     **loc)
             if t == "HATCH":
                 d.setdefault("pattern_name", props["Hatch Pattern"])
             if need_bbox:
                 bbox_fields(e, t, d, mpts, res)
             if "loc_x" not in d and centre is not None:
                 d["loc_x"], d["loc_y"] = _rd(centre[0]), _rd(centre[1])
-            return tuple(d.get(k) for k in cols) + (d.get("attributes"),)
+            return tuple(map(d.get, cols_a))           # cols + the attributes dict, in one C-level pass
 
+        n_tot, n_seen = 0, 0
+        if progress:
+            try:
+                n_tot = len(doc.modelspace()) if s["spaces"].startswith("Model") else \
+                    sum(len(lay) for lay in doc.layouts)
+            except Exception:
+                n_tot = 0
+            progress("measure", 0, n_tot)
+        zone_pats = s.get("zone_pats") or []
+        zone_lay = {}
+        off = set() if s.get("floors_on") and QQ is not None else {"Floor", "Discipline"}
+        if not zones:
+            off.add("Zone")
+        grp_dicts = [(g, info["groups"][g]) for g in GROUP_PROPS if g not in off]   # only the groups in use
         for e, t, layer, block, handle, lname in iter_entities(doc, s, res):
             if stop_event is not None and stop_event.is_set():
                 raise RuntimeError("Stopped by user")
+            n_seen += 1
+            if zone_pats:                       # zone outlines / names are reference geometry, not quantities
+                zl = zone_lay.get(layer)
+                if zl is None:
+                    zl = zone_lay[layer] = QQ is not None and QQ.match_any(layer, zone_pats)
+                if zl:
+                    info["zone_objects"] = info.get("zone_objects", 0) + 1
+                    continue
+            if progress and n_seen % 200 == 0:
+                progress("measure", n_seen, n_tot)
             try:
                 props = entity_props(e, t, layer, block, lname, res)
             except Exception:
@@ -1605,6 +1823,7 @@ def process_file(path, root, s, conv, stop_event=None, doc=None):
                 info["skipped"] += 1
                 if t in DEEP_TYPES:
                     info["notes"] += 1
+                    loc["zone"] = QQ.NO_LOCATION if zones else None
                     recs.append(make_rec(e, t, layer, block, handle, lname, props, True, None, None, None, None,
                                          "Not measurable: %s" % type(ex).__name__, None, None))
                 continue
@@ -1625,18 +1844,25 @@ def process_file(path, root, s, conv, stop_event=None, doc=None):
                     continue
             if note:
                 info["notes"] += 1
+            if zones:
+                loc["zone"] = zidx.find(centre[0], centre[1]) if centre is not None else QQ.NO_LOCATION
+            props["Floor"], props["Discipline"], props["Zone"] = loc["floor"], loc["discipline"], loc["zone"]
             recs.append(make_rec(e, t, layer, block, handle, lname, props, closed, Lm, Am, Vm, Sm, note,
                                  centre, mpts))
             per = Lm if (closed and Lm is not None) else 0.0
             opn = Lm if (not closed and Lm is not None) else 0.0
-            for g in GROUP_PROPS:
-                a = info["groups"][g].setdefault(props.get(g, "") or "(none)", _new_agg())
+            cl, am, vm = (1 if closed else 0), (Am or 0.0), (Vm or 0.0)
+            for g, gd in grp_dicts:
+                k = props.get(g, "") or "(none)"
+                a = gd.get(k)
+                if a is None:
+                    a = gd[k] = _new_agg()
                 a[0] += 1
-                a[1] += 1 if closed else 0
-                a[2] += Am or 0.0
+                a[1] += cl
+                a[2] += am
                 a[3] += per
                 a[4] += opn
-                a[5] += Vm or 0.0
+                a[5] += vm
             info["entities"] += 1
             info["closed"] += 1 if closed else 0
             info["area"] += Am or 0.0
@@ -1644,6 +1870,7 @@ def process_file(path, root, s, conv, stop_event=None, doc=None):
             info["open_length"] += opn
             info["volume"] += Vm or 0.0
         info["status"] = "OK"
+        info["hidden_skipped"] = res.n_hidden
         info["t_extract"] = round(time.time() - t_ex, 2)
         msgs = []
         if info["skipped"]:
@@ -1671,7 +1898,9 @@ def blank_info(path, root, status, message):
                 engine="-", units_source="-", units="-", factor=None, entities=0, closed=0, area=0.0,
                 perimeter=0.0, open_length=0.0, volume=0.0, skipped=0, notes=0, filtered=0, seconds=0.0,
                 message=message, groups=g, layers=g["Layer"], types=g["Object Type"],
-                inventory={}, t_convert=0.0, t_read=0.0, t_extract=0.0)
+                inventory={}, t_convert=0.0, t_read=0.0, t_extract=0.0,
+                floor="", floor_order=9999.0, floor_source="", discipline="", zones=0, zone_source="",
+                units_check="-", units_note="", hidden_skipped=0)
 
 
 def rules_text(s):
@@ -1767,6 +1996,276 @@ def combined_table(records, cols, mode):
 
 
 # --------------------------------------------------------------------------
+#  v8.7 - Checks and Zone x Floor sheets (ideas from Spotter Takeoff Studio's take-off export):
+#  every check is a live formula on the other sheets, so an edit in Excel shows up as CHECK at once.
+# --------------------------------------------------------------------------
+def _xref_count(info):
+    return sum(n for (sp, where, nm), n in (info.get("inventory") or {}).items() if str(where).startswith("XREF"))
+
+
+def quality_issues(info, s):
+    """Problems of one drawing worth a look before the quantities are used -> [text]."""
+    out = []
+    if info["status"] != "OK":
+        out.append("%s - %s" % (info["status"], info.get("message") or "not processed"))
+        return out
+    if not info["entities"]:
+        out.append("No objects measured (layer filter, OFF / FROZEN layers, XREF or empty model space)")
+    uc = info.get("units_check")
+    if uc == "Fixed":
+        out.append("Units fixed by the check: " + info.get("units_note", ""))
+    elif uc == "Suspect":
+        out.append("Units to check: " + info.get("units_note", ""))
+    if str(info.get("units_source", "")).startswith("Fallback"):
+        out.append("Unitless drawing - read as %s (Units & precision › If unitless)" % info.get("units"))
+    if s.get("floors_on") and QQ is not None and info.get("floor") == QQ.NO_FLOOR:
+        out.append("No floor in the file / folder name - add a Floor name rule")
+    nx = _xref_count(info)
+    if nx:
+        out.append("%d XREF(s) not loaded - their objects are not counted (open the referenced DWG)" % nx)
+    if info.get("skipped"):
+        out.append("%d object(s) skipped (invalid geometry)" % info["skipped"])
+    return out
+
+
+def quality_warnings(infos, s):
+    """Short warning line for the top of the Summary sheet."""
+    ii = [i for i in infos if i]
+    cnt = lambda f: sum(1 for i in ii if f(i))
+    w = []
+    for n, txt in ((cnt(lambda i: i["status"] != "OK"), "%d drawing(s) not processed"),
+                   (cnt(lambda i: i["status"] == "OK" and not i["entities"]), "%d drawing(s) with no objects"),
+                   (cnt(lambda i: i.get("units_check") == "Fixed"), "%d drawing(s) with units fixed by the check"),
+                   (cnt(lambda i: i.get("units_check") == "Suspect"), "%d drawing(s) with units to check"),
+                   (cnt(lambda i: s.get("floors_on") and QQ is not None and i["status"] == "OK"
+                        and i.get("floor") == QQ.NO_FLOOR), "%d drawing(s) without a floor"),
+                   (sum(_xref_count(i) for i in ii), "%d XREF(s) not loaded")):
+        if n:
+            w.append(txt % n)
+    return w
+
+
+def _de_ref(keep, key, n_de, absolute=True):
+    """Range of one Data Extraction column (rows 2 … n+1), or None when the column is not in the sheet."""
+    from openpyxl.utils import get_column_letter as L_
+    if key not in keep or n_de <= 0:
+        return None
+    c = L_(keep.index(key) + 1)
+    return "'Data Extraction'!$%s$2:$%s$%d" % (c, c, n_de + 1)
+
+
+def write_zone_floor_sheet(sheet, C, keep, n_de, infos, records, cols, title_font, sub_font, lbl_font, hdr_font,
+                           hdr_fill, total_font, top_border, kpi_fill, center, defer=False):
+    """'Zone x Floor': area / length / count of every zone on every floor as SUMIFS / COUNTIFS on the Data
+    Extraction sheet, with a Layer and an Object type filter cell (wildcards) at the top.
+    Returns dict(area_total, length_total, write) or None when there are no floors and no zones."""
+    from openpyxl.utils import get_column_letter as L_
+    z_rng, f_rng = _de_ref(keep, "zone", n_de), _de_ref(keep, "floor", n_de)
+    if not z_rng and not f_rng:
+        return None
+    idx = {k: i for i, k in enumerate(cols)}
+    zones = sorted({r[idx["zone"]] for r in records[:n_de] if r[idx["zone"]]},
+                   key=lambda z: (z in (QQ.OUTSIDE_ZONES, QQ.NO_LOCATION) if QQ else False, str(z).lower())) \
+        if z_rng else []
+    floors = sorted({r[idx["floor"]] for r in records[:n_de] if r[idx["floor"]]},
+                    key=QQ.floor_sort_key if QQ else str) if f_rng else []
+    zones = zones or ["All zones"]
+    floors = floors or ["All floors"]
+    z_rng = z_rng if zones != ["All zones"] else None
+    f_rng = f_rng if floors != ["All floors"] else None
+    a_rng, l_rng = _de_ref(keep, "area", n_de), _de_ref(keep, "length", n_de)
+    lay_rng, nm_rng = _de_ref(keep, "layer", n_de), _de_ref(keep, "name", n_de)
+    any_rng = z_rng or f_rng
+    nz, nf = len(zones), len(floors)
+    tc = L_(nf + 2)                                                  # Total column
+    blocks = []
+    r0 = 6
+    for title, val in (("Area (m²)", a_rng), ("Length (m)", l_rng), ("Number of objects", "COUNT")):
+        if val is None:
+            continue
+        blocks.append((title, val, r0))                              # group row r0, header r0+1, zones r0+2…
+        r0 += nz + 4
+    if not blocks:
+        return None
+    totals = {b[0]: "'Zone x Floor'!$%s$%d" % (tc, b[2] + 2 + nz) for b in blocks}
+
+    def write():
+        ws = sheet("Zone x Floor", [34] + [15] * nf + [16], freeze=None)
+        ws.append([C(ws, "Zone x Floor - quantities of every zone on every floor", title_font)])
+        ws.append([C(ws, "Live SUMIFS on the Data Extraction sheet. Type a layer or object type in the yellow cells "
+                         "(wildcards * ?) to see one item only; * = everything. Zones = closed outlines on the zone "
+                         "layer(s); floors = from the file / folder names.", sub_font)])
+        yel = PatternFill_("FFF2CC")
+        ws.append([C(ws, "Layer filter", lbl_font, kpi_fill), C(ws, "*", Font_(bold=True), yel)])
+        ws.append([C(ws, "Object type filter", lbl_font, kpi_fill), C(ws, "*", Font_(bold=True), yel)])
+        ws.append([])
+        for title, val, g in blocks:
+            ws.append([C(ws, title, lbl_font)])
+            ws.append([C(ws, h, hdr_font, hdr_fill, align=center) for h in ["Zone"] + floors + ["Total"]])
+            first, last = g + 2, g + 1 + nz
+            for k, z in enumerate(zones):
+                rn = first + k
+                row = [C(ws, z, Font_(bold=True))]
+                for j in range(nf):
+                    col = L_(j + 2)
+                    crit = []
+                    if z_rng:
+                        crit.append("%s,$A%d" % (z_rng, rn))
+                    if f_rng:
+                        crit.append("%s,%s$%d" % (f_rng, col, g + 1))
+                    flt = []
+                    if lay_rng:
+                        flt.append("%s,$B$3" % lay_rng)
+                    if nm_rng:
+                        flt.append("%s,$B$4" % nm_rng)
+                    if val == "COUNT":
+                        fn, head, fm = "COUNTIFS", "", F0
+                    else:
+                        fn, head, fm = "SUMIFS", val + ",", F2
+                    full = "%s(%s%s)" % (fn, head, ",".join(crit + flt))
+                    if flt:                     # filters at * (the default): Excel skips the two filter columns
+                        f = '=IF(AND($B$3="*",$B$4="*"),%s(%s%s),%s)' % (fn, head, ",".join(crit), full)
+                    else:
+                        f = "=" + full
+                    row.append(C(ws, f, fmt=fm))
+                row.append(C(ws, "=SUM(B%d:%s%d)" % (rn, L_(nf + 1), rn), Font_(bold=True),
+                             fmt=F0 if val == "COUNT" else F2))
+                ws.append(row)
+            tot = [C(ws, "Total", total_font, border=top_border)]
+            for j in range(nf + 1):
+                col = L_(j + 2)
+                tot.append(C(ws, "=SUM(%s%d:%s%d)" % (col, first, col, last), total_font,
+                             fmt=F0 if val == "COUNT" else F2, border=top_border))
+            ws.append(tot)
+            ws.append([])                                # one blank row: the next block starts at g + nz + 4
+        ws.append([C(ws, "Hatches / regions / polylines are separate objects - use the Object type filter "
+                         "(e.g. Polyline) so a shape and its hatch are not counted twice.", sub_font)])
+    return dict(area_total=totals.get("Area (m²)"), length_total=totals.get("Length (m)"), write=write)
+
+
+def Font_(**kw):
+    from openpyxl.styles import Font
+    return Font(**kw)
+
+
+def PatternFill_(rgb):
+    from openpyxl.styles import PatternFill
+    return PatternFill("solid", fgColor=rgb)
+
+
+def write_checks_sheet(sheet, C, keep, n_de, n_bf, lay_rows, zf, infos, records, s, maxr, title_font, sub_font,
+                       lbl_font, hdr_font, hdr_fill, center):
+    """'Checks' (second sheet): 1. the totals of every sheet must agree (formulas), 2. drawing / data checks,
+    3. the drawings to look at.  OK = fine, CHECK = look at it, INFO = for the record."""
+    from openpyxl.styles import Font, PatternFill
+    ws = sheet("Checks", [46, 17, 17, 17, 17, 17, 17, 11, 90], freeze=None)
+    ok_font, bad_font = Font(bold=True, color="1E8449"), Font(bold=True, color="C0392B")
+    ws.append([C(ws, "Checks - do the sheets agree, and which drawings need a look?", title_font)])
+    ws.append([C(ws, "Every total here is a formula on the other sheets: edit a quantity there and the checks follow. "
+                     "OK = the sheets agree / nothing found · CHECK = look at it · INFO = for the record.", sub_font)])
+    ws.append([])
+    ws.append([C(ws, "1. Total in each sheet", lbl_font)])
+    ws.append([C(ws, h, hdr_font, hdr_fill, align=center) for h in
+               ["Measure", "Data Extraction", "By File", "By Layer", "Zone x Floor", "Summary", "Largest difference",
+                "Status", "What it means"]])
+    rn = 6
+    rows_ = [("Area (m²)", "area", "H", "E", (zf or {}).get("area_total"), "B11"),
+             ("Total length (m)", "length", "K", "H", (zf or {}).get("length_total"), "B14")]
+    for label, key, bf_col, bl_col, zf_ref, sm_ref in rows_:
+        de = _de_ref(keep, key, n_de)
+        cells = [("=SUM(%s)" % de) if de else ("=0" if n_de == 0 else None),
+                 ("='By File'!%s%d" % (bf_col, n_bf + 2)) if n_bf else None,
+                 ("='By Layer'!%s%d" % (bl_col, lay_rows + 2)) if lay_rows else None,
+                 ("=" + zf_ref) if zf_ref else None,
+                 "='Summary'!%s" % sm_ref]
+        row = [C(ws, label, Font(bold=True))]
+        refs = []
+        for j, f in enumerate(cells):
+            col = "BCDEF"[j]
+            row.append(C(ws, f if f else "-", fmt=F2 if f else None, align=None))
+            if f:
+                refs.append(col)
+        base = refs[0] if refs else None
+        diffs = ["ABS(%s%d-%s%d)" % (base, rn, c, rn) for c in refs[1:]]
+        row.append(C(ws, "=MAX(%s)" % ",".join(diffs) if diffs else 0, fmt=F3))
+        row.append(C(ws, '=IF(G%d<=0.001*MAX(1,ABS(%s%d)),"OK","CHECK")' % (rn, base or "B", rn), Font(bold=True)))
+        row.append(C(ws, "All sheets must give the same total. A difference = a row edited / deleted in one sheet, "
+                         "a filter typed on the Zone x Floor sheet, or rows over Excel's limit.", sub_font))
+        ws.append(row)
+        rn += 1
+    if len(records) > maxr:
+        ws.append([C(ws, "Data Extraction holds the first %s of %s objects (Excel's row limit) - its totals are lower; "
+                         "use the CSV for the full list." % (format(maxr, ","), format(len(records), ",")), sub_font)])
+        rn += 1
+
+    # ---- 2. drawings and data
+    ws.append([])
+    ws.append([C(ws, "2. Drawings and data", lbl_font)])
+    ws.append([C(ws, h, hdr_font, hdr_fill, align=center) for h in
+               ["Check", "Value", "", "", "", "", "", "Status", "What it means"]])
+    rn += 3
+    bf = lambda c: "'By File'!$%s$2:$%s$%d" % (c, c, n_bf + 1)
+    lines = []
+    if n_bf:
+        lines += [("Drawings not processed (failed / stopped)", '=COUNTIF(%s,"<>OK")' % bf("C"), "zero",
+                   "Open the Log sheet for the reason."),
+                  ("Drawings processed with no objects", '=COUNTIFS(%s,"OK",%s,0)' % (bf("C"), bf("F")), "zero",
+                   "Nothing matched: layer filter, OFF / FROZEN layers, XREF or an empty model space."),
+                  ("Drawings whose units the check fixed", '=COUNTIF(%s,"Fixed")' % bf("Q"), "zero",
+                   "The declared unit gave an unbelievable drawing size; quantities use the corrected unit - confirm "
+                   "it (By File › Units Check Note)."),
+                  ("Drawings with units to check", '=COUNTIF(%s,"Suspect")' % bf("Q"), "zero",
+                   "Drawing size not typical for a plan / elevation in the declared unit - a detail, stray objects, "
+                   "or a wrong unit. Set the unit in Units & precision if needed.")]
+        if s.get("floors_on") and QQ is not None:
+            lines.append(("Drawings without a floor", '=COUNTIF(%s,"%s")' % (bf("N"), QQ.NO_FLOOR), "zero",
+                          "No floor word in the file / folder name - add a rule (e.g. *_P1_* = Podium 1)."))
+    z = _de_ref(keep, "zone", n_de)
+    if z and QQ is not None:
+        a = _de_ref(keep, "area", n_de)
+        lines.append(("Objects outside every zone", '=COUNTIF(%s,"%s")' % (z, QQ.OUTSIDE_ZONES), "zero",
+                      "Their centre is outside all zone outlines: a zone is missing or does not close."))
+        if a:
+            lines.append(("Area outside every zone (m²)", '=SUMIF(%s,"%s",%s)' % (z, QQ.OUTSIDE_ZONES, a), "zero",
+                          "Area of those objects."))
+    ii = [i for i in infos if i]
+    nx = sum(_xref_count(i) for i in ii)
+    lines.append(("XREFs not loaded (their objects are not counted)", nx, "zero",
+                  "Open / bind the referenced drawings and add them to the list."))
+    hid = sum(i.get("hidden_skipped", 0) for i in ii)
+    lines.append(("Objects on OFF / FROZEN layers left out", hid, "info",
+                  "Quick Select › Skip OFF / FROZEN layers is %s." % ("on" if s.get("skip_hidden") else "off")))
+    sk = sum(i.get("skipped", 0) for i in ii)
+    lines.append(("Objects skipped (invalid geometry)", sk, "info", "Listed per drawing in the Log sheet."))
+    zo = sum(i.get("zone_objects", 0) for i in ii)
+    if s.get("zone_pats"):
+        lines.append(("Objects on the zone layers (left out of the quantities)", zo, "info",
+                      "Zone outlines and names (%s) are reference geometry, not quantities." %
+                      ", ".join(s.get("zone_pats") or [])))
+    for label, f, kind, meaning in lines:
+        st = ('=IF(B%d=0,"OK","CHECK")' % rn) if kind == "zero" else "INFO"
+        ws.append([C(ws, label, Font(bold=True)), C(ws, f, fmt=F2 if "SUMIF(" in str(f) else F0)] +
+                  [None] * 5 + [C(ws, st, Font(bold=True)), C(ws, meaning, sub_font)])
+        rn += 1
+
+    # ---- 3. drawings to look at
+    ws.append([])
+    ws.append([C(ws, "3. Drawings to look at", lbl_font)])
+    ws.append([C(ws, h, hdr_font, hdr_fill, align=center) for h in
+               ["Drawing", "Floor", "Units", "", "", "", "", "Status", "Issue"]])
+    n = 0
+    for i in sorted(ii, key=lambda x: (x["subfolder"].lower(), x["name"].lower())):
+        for issue in quality_issues(i, s):
+            ws.append([C(ws, os.path.join(i["subfolder"], i["name"]) if i["subfolder"] not in ("", ".", "(root)")
+                         else i["name"]),
+                       i.get("floor") or "-", i.get("units") or "-"] + [None] * 4 +
+                      [C(ws, "CHECK", bad_font), C(ws, issue)])
+            n += 1
+    if not n:
+        ws.append([C(ws, "No drawing needs a look.", ok_font)])
+
+
+# --------------------------------------------------------------------------
 #  Excel export - streamed (write-only) so very large drawing sets fit in memory.
 #  No signature in the workbook by design.
 # --------------------------------------------------------------------------
@@ -1795,8 +2294,18 @@ def write_workbook(out_path, root, infos, records, s, started):
     wb = Workbook(write_only=True)
     used_names = set()
 
+    style_cache = {}                     # one style per (font, fill, format, alignment, border): millions of
+                                         # numeric cells reuse it instead of setting each attribute again
+
     def C(ws, v, font=None, fill=None, fmt=None, align=None, border=None):
         c = WriteOnlyCell(ws, value=v)
+        if not (font or fill or fmt or align or border):
+            return c
+        key = (font, fill, fmt, align, border)    # openpyxl styles hash / compare by value
+        st = style_cache.get(key)
+        if st is not None:
+            c._style = st                   # StyleArray is never changed after this, so sharing is safe
+            return c
         if font:
             c.font = font
         if fill:
@@ -1807,6 +2316,7 @@ def write_workbook(out_path, root, infos, records, s, started):
             c.alignment = align
         if border:
             c.border = border
+        style_cache[key] = c._style
         return c
 
     def uniq_headers(hs):
@@ -1887,7 +2397,13 @@ def write_workbook(out_path, root, infos, records, s, started):
     ws.append([C(ws, "DWG Quantities & Data Extraction - Summary", title_font)])
     ws.append([C(ws, "Generated %s  |  Source: %s" % (started.strftime("%d-%b-%Y %H:%M"), root), sub_font)])
     ws.append([C(ws, "Selection: " + rules_text(s), sub_font)])
-    ws.append([])
+    warn = quality_warnings(infos, s)
+    if warn:
+        ws.append([C(ws, "⚠  Check before use: " + "  ·  ".join(warn) + "  -  see the Checks sheet.",
+                     Font(bold=True, color="C0392B"))])
+    else:
+        ws.append([C(ws, "✓  Drawing checks passed - the Checks sheet keeps the totals of every sheet in step.",
+                     Font(bold=True, color="1E8449"))])
     row = 5
     kpis = [
         ("Drawings scanned", len([i for i in infos if i]), F0),
@@ -1923,9 +2439,20 @@ def write_workbook(out_path, root, infos, records, s, started):
                         "Open Length (m)", "Total Length (m)", "Volume (m³)"],
           rows, [None, F0, F0, F0, F2, F2, F2, F2, F3], "tblSubfolder", totals=[1, 2, 3, 4, 5, 6, 7, 8])
 
-    # ---------- Data Extraction (one row per object) ----------
+    # ---------- Data Extraction layout (needed by Checks / Zone x Floor, written below) ----------
     MAXR = 1048570
     headers, keep, fmts, rowgen, _tags = extraction_table(records[:MAXR], cols)
+    n_de = min(len(records), MAXR)
+    lay_rows = len(merged("Layer")) if "Layer" in (s.get("sheets") or DEFAULT_SHEETS) else 0
+    n_bf = len([x for x in infos if x])
+    zf = write_zone_floor_sheet(sheet, C, keep, n_de, infos, records, cols, title_font, sub_font, lbl_font,
+                                hdr_font, hdr_fill, total_font, top_border, kpi_fill, center, defer=True)
+    write_checks_sheet(sheet, C, keep, n_de, n_bf, lay_rows, zf, infos, records, s, MAXR,
+                       title_font, sub_font, lbl_font, hdr_font, hdr_fill, center)
+    if zf:
+        zf["write"]()
+
+    # ---------- Data Extraction (one row per object) ----------
     widths = []
     for k in keep:
         widths.append({"subfolder": 24, "drawing": 30, "layer": 24, "hyperlink": 36, "hyperlink_desc": 24,
@@ -1954,6 +2481,8 @@ def write_workbook(out_path, root, infos, records, s, started):
         data = merged(g)
         if g == "Block Name":
             data.pop("(none)", None)
+        if g in LOCATION_PROPS and set(data) <= {"(none)"}:
+            continue                                     # Floors & zones off (or nothing found)
         title = {"Block Name": "By Block", "Object Type": "By Object Type"}.get(g, "By " + g)
         ws = sheet(title, [38, 11, 11, 13, 16, 16, 16, 16, 14, 18])
         rows = []
@@ -1966,17 +2495,20 @@ def write_workbook(out_path, root, infos, records, s, started):
                   rows, [None, F0, F0, F0, F2, F2, F2, F2, F3, F2], "tbl" + g, totals=[2, 3, 4, 5, 6, 7, 8])
 
     # ---------- By File ----------
-    ws = sheet("By File", [36, 40, 10, 20, 11, 11, 13, 15, 15, 15, 15, 14, 9])
+    ws = sheet("By File", [36, 40, 10, 20, 11, 11, 13, 15, 15, 15, 15, 14, 9, 16, 18, 8, 13, 70])
     rows = []
     for i in sorted([x for x in infos if x], key=lambda x: (x["subfolder"].lower(), x["name"].lower())):
         rows.append((i["subfolder"], i["name"], i["status"], i["units"], i["factor"], i["entities"],
                      i["closed"], i["area"], i["perimeter"], i["open_length"],
-                     i["perimeter"] + i["open_length"], i["volume"], i["seconds"]))
+                     i["perimeter"] + i["open_length"], i["volume"], i["seconds"],
+                     i.get("floor") or "-", i.get("discipline") or "-", i.get("zones", 0),
+                     i.get("units_check", "-"), i.get("units_note", "")))
     table(ws, 1, ["Subfolder", "Drawing", "Status", "Units", "Factor to m", "Objects",
                   "Closed Shapes", "Area (m²)", "Perimeter (m)", "Open Length (m)",
-                  "Total Length (m)", "Volume (m³)", "Seconds"],
-          rows, [None, None, None, None, "0.######", F0, F0, F2, F2, F2, F2, F3, "0.0"], "tblByFile",
-          totals=[5, 6, 7, 8, 9, 10, 11])
+                  "Total Length (m)", "Volume (m³)", "Seconds", "Floor", "Discipline", "Zones", "Units Check",
+                  "Units Check Note"],
+          rows, [None, None, None, None, "0.######", F0, F0, F2, F2, F2, F2, F3, "0.0", None, None, F0, None, None],
+          "tblByFile", totals=[5, 6, 7, 8, 9, 10, 11])
 
     # ---------- Inventory (what each drawing really contains) ----------
     ws = sheet("Inventory", [26, 34, 12, 46, 26, 11])
@@ -2016,6 +2548,11 @@ def write_workbook(out_path, root, infos, records, s, started):
         ("Skip DEFPOINTS", s.get("skip_defpoints", True)),
         ("Close coincident ends", s["close_coincident"]), ("Spaces", s["spaces"]),
         ("Minimum area (m²)", s["min_area"]), ("Combine identical rows", cmode),
+        ("Units check", s.get("units_check", "-")),
+        ("Floor & discipline from names", "Yes" if s.get("floors_on") else "No"),
+        ("Floor name rules", "; ".join("%s = %s" % r for r in (s.get("floor_rules") or [])) or "-"),
+        ("Zone layers", ", ".join(s.get("zone_pats") or []) or "-"),
+        ("Zones drawing", s.get("zones_file") or "-"),
         ("Extraction columns", ", ".join(COL_INFO[k][1] for k in cols if k in COL_INFO)),
         ("Run started", started.strftime("%d-%b-%Y %H:%M:%S")), ("Data Extraction rows", len(records)),
         ("Note", "Data Extraction sheet truncated at %d rows (Excel limit) - use the CSV" % MAXR
@@ -2418,22 +2955,7 @@ def labels_lisp(sel, opts):
 
 
 def run_acad_labels(acad_exe, dwg_path, sel, opts, timeout=600):
-    work = safe_tempdir()
-    try:
-        lsp = os.path.join(work, "labels.lsp")
-        scr = os.path.join(work, "labels.scr")
-        with open(lsp, "w", encoding="utf-8") as fh:
-            fh.write(labels_lisp(sel, opts))
-        with open(scr, "w", encoding="ascii", errors="ignore") as fh:
-            fh.write('_.FILEDIA\n0\n(load "%s")\n_.QSAVE\n' % lsp.replace("\\", "/"))
-        proc = subprocess.run([acad_exe, "/i", dwg_path, "/s", scr], capture_output=True, timeout=timeout,
-                              creationflags=NO_WINDOW)
-        raw = (proc.stdout or b"") + (proc.stderr or b"")
-        txt = raw.decode("utf-16-le", "ignore") if b"\x00" in raw[:200] else raw.decode("utf-8", "ignore")
-        if "LABELING-OK" not in txt.replace("\x00", ""):
-            raise RuntimeError("AutoCAD Core Console did not confirm the labels (exit %s)" % proc.returncode)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    run_acad_lisp(acad_exe, dwg_path, labels_lisp(sel, opts), "LABELING-OK", timeout=timeout)
 
 
 def open_in_cad(path):
@@ -2667,6 +3189,51 @@ def openings_lisp(handles, layer):
     return "\n".join(out) + "\n"
 
 
+CONSOLE_LOG = os.path.join(tempfile.gettempdir(), "QS_CORE_console_last.txt")
+
+
+def core_console_script(lsp, work):
+    """Script for AutoCAD Core Console. The job LISP sits in a temp folder, which AutoCAD does not trust: with
+    SECURELOAD = 1 (the default on most PCs) the Core Console silently refuses to (load) it and the job does
+    nothing. So the temp folder is added to TRUSTEDPATHS and SECURELOAD is set to 0 for the load only - both
+    are put back right after (they are per-user settings)."""
+    w = work.replace("\\", "/")
+    return "\n".join([
+        "_.FILEDIA", "0",
+        '(setq qs:sl (getvar "SECURELOAD") qs:tp (getvar "TRUSTEDPATHS"))',
+        '(setvar "TRUSTEDPATHS" (strcat qs:tp ";%s"))' % w,
+        '(setvar "SECURELOAD" 0)',
+        '(load "%s")' % lsp.replace("\\", "/"),
+        '(setvar "SECURELOAD" qs:sl)',
+        '(setvar "TRUSTEDPATHS" qs:tp)',
+        "_.QSAVE", ""])
+
+
+def console_hint(txt, code):
+    """Why a Core Console job did not confirm - from what the console printed."""
+    low = txt.lower()
+    lines = [l.replace("Command:", "").strip() for l in txt.splitlines()]
+    lines = [l for l in lines if l and not l.startswith(("Regenerating", "_."))]
+    tail = "  ·  ".join(lines[-4:])[:300]
+    if not txt.strip():
+        why = ("the Core Console printed nothing - it did not start the job. It needs full AutoCAD (not LT); "
+               "check Settings › DWG reader engine › Executable points to accoreconsole.exe of an installed AutoCAD")
+    elif "untrusted" in low or "secureload" in low or "unsigned" in low:
+        why = "AutoCAD blocked the job's LISP file (SECURELOAD / Trusted Locations policy on this PC - ask IT to " \
+              "allow loading LISP, or set SECURELOAD to 0 in AutoCAD)"
+    elif "write-protected" in low or "read-only" in low or "being used by" in low or "locked" in low:
+        why = "the drawing is locked (open in AutoCAD on this or another PC, or the folder is read-only)"
+    elif "not a valid drawing" in low or "unable to open" in low or "cannot find" in low or "drawing file is " in low:
+        why = "the Core Console could not open the drawing (newer DWG version than this AutoCAD, or a damaged file)"
+    elif "error:" in low:
+        e_ = [l for l in lines if "error" in l.lower()]
+        why = "the job's LISP stopped with an AutoCAD error: %s" % (e_[-1][:160] if e_ else "?")
+    else:
+        why = "the job did not report back"
+    return "AutoCAD Core Console did not confirm the job (exit %s): %s.%s\nFull console output: %s" % (
+        code, why, ("\nLast lines: " + tail) if tail else "", CONSOLE_LOG)
+
+
 def run_acad_lisp(acad_exe, dwg_path, lisp_text, ok_token, timeout=900):
     work = safe_tempdir()
     try:
@@ -2675,14 +3242,19 @@ def run_acad_lisp(acad_exe, dwg_path, lisp_text, ok_token, timeout=900):
         with open(lsp, "w", encoding="utf-8") as fh:
             fh.write(lisp_text)
         with open(scr, "w", encoding="ascii", errors="ignore") as fh:
-            fh.write('_.FILEDIA\n0\n(load "%s")\n_.QSAVE\n' % lsp.replace("\\", "/"))
+            fh.write(core_console_script(lsp, work))
         proc = subprocess.run([acad_exe, "/i", dwg_path, "/s", scr], capture_output=True, timeout=timeout,
                               creationflags=NO_WINDOW)
         raw = (proc.stdout or b"") + (proc.stderr or b"")
         txt = raw.decode("utf-16-le", "ignore") if b"\x00" in raw[:200] else raw.decode("utf-8", "ignore")
         txt = txt.replace("\x00", "")
+        try:                                       # kept for support: the last job's full console output
+            with open(CONSOLE_LOG, "w", encoding="utf-8") as fh:
+                fh.write("%s\n%s\nexit %s\n\n%s" % (dwg_path, acad_exe, proc.returncode, txt))
+        except OSError:
+            pass
         if ok_token not in txt:
-            raise RuntimeError("AutoCAD Core Console did not confirm the job (exit %s)" % proc.returncode)
+            raise RuntimeError(console_hint(txt, proc.returncode))
         return txt
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -6153,23 +6725,36 @@ def com_rename_live(path, ops, save=True):
 
 # ---------- subcontractor split materials:  30%-70%  →  ALPHA-30%@BETA-70% ----------
 _RAW_SPLIT = re.compile(r"^\s*\d+(?:\.\d+)?\s*%(?:\s*[-–]\s*\d+(?:\.\d+)?\s*%)*\s*$")
-_NAMED_PART = re.compile(r"^\s*(.+?)\s*-\s*(\d+(?:\.\d+)?)\s*%\s*$")
+_NAMED_PART = re.compile(r"^\s*(.+?)\s*-\s*(\d+(?:\.\d+)?)\s*%?\s*$")
+SPLIT_DELIM = "@"                      # between the contractors of a material: Power-40%@Tawazun-60% (option)
 
 
-def parse_split(name):
-    """'30%-70%' -> [(None,'30'),(None,'70')];  'A-30%@B-70%' -> [('A','30'),('B','70')];  else None."""
+def parse_split(name, delim=None):
+    """'30%-70%' -> [(None,'30'),(None,'70')];  'A-30%@B-70%' -> [('A','30'),('B','70')];  else None.
+    Tolerant of the way materials really get typed: the last share without % ('…@Ammar-0'), a missing
+    delimiter after a % ('Tawazun-0%Ammar-40%'), spaces, and a delimiter other than @ (option)."""
     t = str(name or "")
     if _RAW_SPLIT.match(t):
         return [(None, p) for p in re.findall(r"(\d+(?:\.\d+)?)\s*%", t)]
-    if "%" in t:
-        parts = []
-        for seg in t.split("@"):
-            m = _NAMED_PART.match(seg)
-            if not m:
-                return None
-            parts.append((m.group(1), m.group(2)))
-        return parts
-    return None
+    if "%" not in t:
+        return None
+    d = (delim or SPLIT_DELIM or "@").strip() or "@"
+    t = re.sub(r"%\s*(?=[^\s\d%" + re.escape(d) + r"])", "%" + d, t)     # '0%Ammar' -> '0%@Ammar'
+    parts = []
+    for seg in t.split(d):
+        if not seg.strip():
+            continue
+        m = _NAMED_PART.match(seg)
+        if not m:
+            return None
+        parts.append((m.group(1), m.group(2)))
+    return parts or None
+
+
+def shares_text(shares, delim=None):
+    """Shares written the one way the Excel formulas read them: Name-40%@Name-60% (with the chosen delimiter)."""
+    d = (delim or SPLIT_DELIM or "@").strip() or "@"
+    return d.join("%s-%s%%" % (who, ("%.4f" % (fr * 100)).rstrip("0").rstrip(".")) for who, fr in shares)
 
 
 def split_new_name(name, subs, drop_zero=False, rebuild=False):
@@ -6430,6 +7015,132 @@ def parse_region_dump(text, s):
     return _finish_regions(out, zl), dwg, lbl
 
 
+def com_region_read(doc, s, step=None, stop=None):
+    """Plan B for 'Scan current CAD': read the REGIONs straight through COM (no LISP, no command line).
+    Slower than the QSREGDUMP routine (every property is a call into AutoCAD) but it does not depend on
+    AutoCAD's command line - it works when the LISP is blocked (SECURELOAD policy, a dialog, a busy command
+    line). Writes the same text as QSREGDUMP, so parse_region_dump reads both."""
+    step = step or (lambda *a: None)
+    pythoncom, w32 = acad_com()
+
+    def V(vt, vals):
+        return w32.VARIANT(vt, vals)
+
+    def g(fn, *a):
+        return _com_call(fn, *a, tries=40)
+
+    def flat(v):
+        try:
+            return " ".join("%.6f" % float(x) for x in v) + " "
+        except Exception:
+            return ""
+
+    def xdata(o, app):
+        try:
+            _t, vals = o.GetXData(app)
+            for v_ in (vals or ())[1:]:
+                if isinstance(v_, str):
+                    return v_
+        except Exception:
+            pass
+        return ""
+    lay_mat = {}
+
+    def layer_material(lay):
+        if lay not in lay_mat:
+            try:
+                lay_mat[lay] = g(lambda: doc.Layers.Item(lay).Material) or ""
+            except Exception:
+                lay_mat[lay] = ""
+        return lay_mat[lay]
+    name = "QSCORE_%d" % os.getpid()
+    sets = g(lambda: doc.SelectionSets)
+    try:
+        g(sets.Item, name).Delete()
+    except Exception:
+        pass
+    ss = g(sets.Add, name)
+    try:
+        g(ss.Select, 5, None, None, V(pythoncom.VT_ARRAY | pythoncom.VT_I2, [0, 410]),
+          V(pythoncom.VT_ARRAY | pythoncom.VT_VARIANT, ["REGION", "Model"]))
+        n = int(g(lambda: ss.Count))
+        lines = ["U\t%s\t%s\t%s" % (g(doc.GetVariable, "INSUNITS"), g(doc.GetVariable, "DWGNAME"),
+                                   g(doc.GetVariable, "DWGPREFIX")), "N\t%d" % n]
+        t0 = time.time()
+        for i in range(n):
+            if stop is not None and stop.is_set():
+                raise RuntimeError("Stopped")
+            if i % 50 == 0:
+                el = time.time() - t0
+                eta = el / i * (n - i) if i else 0
+                step(0, "Reading the regions through COM… %s / %s%s" % (
+                    format(i, ","), format(n, ","), ("  ·  ~%d:%02d left" % (eta // 60, eta % 60)) if i > 200 else ""),
+                     0.02 + 0.9 * i / max(1, n))
+            try:
+                o = g(ss.Item, i)
+                h = g(lambda: o.Handle)
+            except Exception as ex:
+                lines.append("X\t?\t%s" % str(ex).replace("\t", " ")[:120])
+                continue
+            try:
+                lay = g(lambda: o.Layer)
+                try:
+                    mat = g(lambda: o.Material)
+                except Exception:
+                    mat = "BYLAYER"
+                if not mat or mat.upper() == "BYLAYER":
+                    mat = layer_material(lay)
+                url = dsc = ""
+                try:
+                    hl = g(lambda: o.Hyperlinks)
+                    if int(g(lambda: hl.Count)) > 0:
+                        h0 = g(hl.Item, 0)
+                        url, dsc = g(lambda: h0.URL) or "", g(lambda: h0.URLDescription) or ""
+                except Exception:
+                    pass
+                if not url:
+                    url = xdata(o, "PE_URL")
+                try:
+                    a = "%.8f" % float(g(lambda: o.Area))
+                except Exception:
+                    a = ""
+                try:
+                    p = "%.8f" % float(g(lambda: o.Perimeter))
+                except Exception:
+                    p = ""
+                try:
+                    nrm = flat(g(lambda: o.Normal))
+                except Exception:
+                    nrm = ""
+                try:
+                    mn, mx = g(o.GetBoundingBox)
+                    c = flat([(float(x) + float(y)) / 2 for x, y in zip(mn, mx)])
+                    bmn, bmx = flat(mn), flat(mx)
+                except Exception:
+                    c = bmn = bmx = ""
+                clean = lambda v: str(v or "").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+                lines.append("\t".join(["R", h, clean(lay), clean(mat), clean(url), clean(dsc),
+                                        clean(xdata(o, "ZPARENT")), a, p, nrm, c, bmn, bmx]))
+            except Exception as ex:
+                lines.append("X\t%s\t%s" % (h, str(ex).replace("\t", " ")[:120]))
+        try:                                       # SURFACEs need the THICKEN routine: only counted here
+            ss.Clear()
+            g(ss.Select, 5, None, None, V(pythoncom.VT_ARRAY | pythoncom.VT_I2, [0, 410]),
+              V(pythoncom.VT_ARRAY | pythoncom.VT_VARIANT, ["*SURFACE", "Model"]))
+            ns = int(g(lambda: ss.Count))
+            if ns:
+                lines.append("S\t%d" % ns)
+        except Exception:
+            pass
+        lines.append("END")
+        return "\n".join(lines)
+    finally:
+        try:
+            ss.Delete()
+        except Exception:
+            pass
+
+
 def com_region_dump(s, step=None, stop=None, timeout=900, path=None):
     """Regions of the drawing open in AutoCAD, read by AutoCAD itself (QSREGDUMP routine) - no DWG conversion.
     Returns (rows, drawing name, unit label)."""
@@ -6468,6 +7179,12 @@ def com_region_dump(s, step=None, stop=None, timeout=900, path=None):
             doc.SetVariable("SECURELOAD", 0)
         except Exception:
             secure = None
+        try:                                           # a command still running blocks the command line: Esc it
+            if int(_com_call(doc.GetVariable, "CMDACTIVE", tries=8)) != 0:
+                _com_call(doc.SendCommand, "\x1b\x1b", tries=8)
+                time.sleep(0.8)
+        except Exception:
+            pass
         step(0, "AutoCAD is reading the regions…", 0.02)
         _com_call(doc.SendCommand, '(load "%s")\n' % lsp.replace("\\", "/"))
         t0, raw, last_k, last_t, prog = time.time(), b"", -1, time.time(), out + ".prog"
@@ -6497,11 +7214,25 @@ def com_region_dump(s, step=None, stop=None, timeout=900, path=None):
             if n_:
                 step(0, "AutoCAD is reading the regions… %s / %s" % (format(max(k_, 0), ","), format(n_, ",")),
                      0.02 + 0.9 * max(k_, 0) / n_)
-            elif now - t0 > 45:
-                raise RuntimeError(
-                    "AutoCAD did not start the reading routine. Click once inside the AutoCAD window, close any "
-                    "open dialog there (e.g. 'Load executable files' - choose 'Always load'), then press "
-                    "🔄 Refresh / Scan current CAD again.")
+            elif now - t0 > 20:
+                # the command line did not take the routine (LISP blocked by policy, a dialog, a busy command
+                # line…): read the regions straight through COM instead - slower, but it does not need the LISP
+                step(0, "AutoCAD's command line did not answer - reading the regions through COM (slower)…", 0.02)
+                try:
+                    _com_call(doc.SendCommand, "\x1b\x1b", tries=4)   # drop the queued (load …) if it is waiting
+                except Exception:
+                    pass
+                try:
+                    text = com_region_read(doc, s, step, stop)
+                except RuntimeError:
+                    raise
+                except Exception as ex:
+                    raise RuntimeError(
+                        "AutoCAD did not start the reading routine, and reading through COM failed too (%s). "
+                        "Click once inside the AutoCAD window, close any open dialog there (e.g. 'Load executable "
+                        "files' - choose 'Always load'), then press Refresh / Scan current CAD again." % ex)
+                raw = text.encode("utf-8")
+                break
             if n_ and k_ >= n_ and now - last_t > 120:
                 raise RuntimeError("AutoCAD finished the regions but did not close the result file")
             if n_ and k_ < n_ and now - last_t > 240:
@@ -6777,6 +7508,35 @@ def num_ranges(ns):
 KID_ORDER = {"Opening": 0, "Outline step": 1, "Border": 2}
 
 
+def number_gaps(all_rows, kept_rows):
+    """Hyperlink numbers 1..max per drawing over EVERY region read:
+    missing  = in no region at all (a wall that was never labelled / a number skipped by ZLABEL)
+    left_out = present in the drawing but every region with it is left out by the layer / material selection."""
+    def nums(rows):
+        out = {}
+        for r in rows:
+            try:
+                n_ = float(r.get("number") or "")
+            except ValueError:
+                continue
+            if n_ == int(n_) and n_ > 0:
+                out.setdefault(r.get("drawing") or "", set()).add(int(n_))
+        return out
+    alln, kept = nums(all_rows), nums(kept_rows)
+    missing, left = OrderedDict(), OrderedDict()
+    for d_, ns in alln.items():
+        top = max(ns)
+        if top > 5000:
+            continue
+        gaps = sorted(set(range(1, top + 1)) - ns)
+        if gaps:
+            missing[d_] = gaps
+        lo = sorted(ns - kept.get(d_, set()))
+        if lo:
+            left[d_] = lo
+    return missing, left
+
+
 def facade_takeoff(rows, subs=(), rules=None):
     """Emad's facade method. Net Qty per numbered wall =
          wall region area
@@ -7010,13 +7770,10 @@ def write_facade_workbook(path, ft):
     AZ = A + ';-' + A + ';"-"'                          # zero shows as "-"
     hdr_font, hdr_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor=navy)
     calc_fill = PatternFill("solid", fgColor="EAF2FB")
-    tot_fill = PatternFill("solid", fgColor="DCE6F1")
-    orphan_fill = PatternFill("solid", fgColor="FBE3E3")
     add_fill = PatternFill("solid", fgColor="E6F4EA")
     ded_fill = PatternFill("solid", fgColor="FCE8E6")
     input_fill = PatternFill("solid", fgColor="FFF4CC")
     tot_font, top = Font(bold=True, color=navy), Border(top=Side(style="medium", color=navy))
-    sep = Border(bottom=Side(style="thin", color="7F9DC4"))
     type_font = {t_: Font(bold=True, color=c_) for t_, c_ in (("Wall", "1F3A5F"), ("Opening", "2E6B30"),
                                                               ("Outline step", "8A6D00"), ("Border", "9C2B2B"))}
     wb = Workbook()
@@ -7061,7 +7818,11 @@ def write_facade_workbook(path, ft):
                  "e.g.  *CORR*  or  *x3.*  - Excel wildcards * ?"])
     ws_r.append(["Count outline steps as openings (1 = yes, 0 = no)", 1 if r_.get("steps") else 0,
                  "Z-SUB-IGNORED pieces (outline steps / gables found by ZSUB) - listed on Detail, counted only when 1"])
-    for rr, fm in ((2, "0.00"), (3, "0.00"), (4, P), (5, "0"), (7, "0.00"), (8, "@"), (9, "0")):
+    delim = (SPLIT_DELIM or "@").strip() or "@"
+    ws_r.append(["Share delimiter in 'Shares (text)'", delim,
+                 "Detail › Shares (text) = Name-40%" + delim + "Name-60% - the Subcontractor / Sub % columns are "
+                 "formulas that split it at this character (Name = text before the last '-', % = the number after)"])
+    for rr, fm in ((2, "0.00"), (3, "0.00"), (4, P), (5, "0"), (7, "0.00"), (8, "@"), (9, "0"), (10, "@")):
         ws_r.cell(row=rr, column=2).number_format = fm
         ws_r.cell(row=rr, column=2).fill = input_fill
     SMALL, LARGE, HALF, BORD = "%s!$B$2" % RU, "%s!$B$3" % RU, "%s!$B$4" % RU, "%s!$B$5" % RU
@@ -7080,8 +7841,16 @@ def write_facade_workbook(path, ft):
         cols += ["Subcontractor %d" % (i + 1), "Sub %d %%" % (i + 1), "Sub %d Qty (m²)" % (i + 1)]
         widths += [16, 8, 12]
     CHK, NOTE = S0 + 3 * K, S0 + 3 * K + 1
-    cols += ["Check %", "Note"]
-    widths += [9, 34]
+    SH = NOTE + 1                                       # the shares as text - the split formulas read it
+    cols += ["Check %", "Note", "Shares (text) ✎"]
+    widths += [9, 34, 44]
+    DL = "%s!$B$10" % RU                                # the delimiter (Rules)
+
+    def seg_f(k, r):                                    # k-th share of the text, e.g. 'Tawazun-40%'
+        return 'TRIM(MID(SUBSTITUTE(${sh}{r},{d},REPT(" ",200)),{o},200))'.format(sh=CL(SH), r=r, d=DL, o=k * 200 + 1)
+
+    def last_dash(sg):
+        return 'FIND("~",SUBSTITUTE({g},"-","~",LEN({g})-LEN(SUBSTITUTE({g},"-",""))))'.format(g=sg)
     header(ws_d, cols, widths)
     ws_d.freeze_panes = "D2"
     ws_d.page_setup.orientation = "landscape"
@@ -7122,16 +7891,19 @@ def write_facade_workbook(path, ft):
         line[j("DED")] = '=IF(${TYPE}{r}="Border",${AREA}{r}*${FACT}{r},${ABOVE}{r})'.format(**f_)
         line[j("NET")] = "=${ADD}{r}-${DED}{r}".format(**f_)
         pct = []
-        for k in range(K):
+        for k in range(K):                              # name / % / quantity: formulas on Shares (text)
             cp = S0 + 1 + 3 * k
-            if k < len(x["shares"]):
-                who, fr = x["shares"][k]
-                line[S0 - 1 + 3 * k] = who
-                line[cp - 1] = fr
-                line[cp] = "=${n}{r}*{p}{r}".format(n=X["NET"], r=r, p=CL(cp))
+            sg = seg_f(k, r)
+            ld = last_dash(sg)
+            line[S0 - 1 + 3 * k] = '=IF({g}="","",IFERROR(TRIM(LEFT({g},{ld}-1)),{g}))'.format(g=sg, ld=ld)
+            line[cp - 1] = ('=IF({g}="","",IFERROR(VALUE(SUBSTITUTE(TRIM(MID({g},{ld}+1,30)),"%",""))/100,0))'
+                            .format(g=sg, ld=ld))
+            line[cp] = "=${n}{r}*N({p}{r})".format(n=X["NET"], r=r, p=CL(cp))
             pct.append("%s%d" % (CL(cp), r))
         line[CHK - 1] = "=SUM(%s)" % ",".join(pct)
         line[NOTE - 1] = x["note"]
+        line += [None] * (SH - len(line))
+        line[SH - 1] = shares_text(x["shares"])
         ws_d.append(line)
         # ---- formats (cell by cell: ws[row] would rescan the whole sheet every time)
         cell = ws_d.cell
@@ -7153,6 +7925,7 @@ def write_facade_workbook(path, ft):
             cell(row=r, column=S0 + 1 + 3 * k).number_format = P
             cell(row=r, column=S0 + 2 + 3 * k).number_format = A
         cell(row=r, column=CHK).number_format = P
+        cell(row=r, column=SH).fill = input_fill
         cell(row=r, column=FD["ADD"]).fill = add_fill
         cell(row=r, column=FD["DED"]).fill = ded_fill
         cell(row=r, column=FD["FACT"]).fill = calc_fill
@@ -7165,7 +7938,7 @@ def write_facade_workbook(path, ft):
         r += 1
     last = max(r - 1, 2)
     if r - 1 >= 2:
-        ws_d.auto_filter.ref = "A1:%s%d" % (CL(NOTE), r - 1)
+        ws_d.auto_filter.ref = "A1:%s%d" % (CL(SH), r - 1)
     # ---- total (SUBTOTAL: filter a hyperlink number / layer / type and the total follows the filter)
     tr = last + 2
     ws_d.cell(row=tr, column=1, value="TOTAL (visible lines)").font = tot_font
@@ -7175,7 +7948,7 @@ def write_facade_workbook(path, ft):
             [S0 + 2 + 3 * k for k in range(K)]:
         c = ws_d.cell(row=tr, column=col, value="=SUBTOTAL(109,{c}2:{c}{L})".format(c=CL(col), L=last))
         c.font, c.number_format = tot_font, ("#,##0" if col == FD["MM2"] else A)
-    for col in range(1, NOTE + 1):
+    for col in range(1, SH + 1):
         ws_d.cell(row=tr, column=col).border = top
 
     # ---- Summary (per subcontractor, SUMIF over every Sub-n column of the Total lines)
@@ -7211,7 +7984,8 @@ def write_facade_workbook(path, ft):
     c = ws_s.cell(row=rr + 1, column=2, value="=" + net_total)
     c.number_format, c.font = A, grey
     rr += 3
-    ws_s.cell(row=rr, column=1, value="Hyperlink numbers missing in the sequence").font = tot_font
+    ws_s.cell(row=rr, column=1, value="Hyperlink numbers not found in the drawing (no region carries them - "
+                                         "check ZLABEL)").font = tot_font
     if ft.get("missing"):
         for d_, gaps in ft["missing"].items():
             rr += 1
@@ -7221,6 +7995,15 @@ def write_facade_workbook(path, ft):
     else:
         rr += 1
         ws_s.cell(row=rr, column=1, value="none - every number from 1 to the last one is present").font = grey
+    if ft.get("left_out"):
+        rr += 2
+        ws_s.cell(row=rr, column=1, value="Numbers in the drawing but left out by the layer / material selection"
+                  ).font = tot_font
+        for d_, ns in ft["left_out"].items():
+            rr += 1
+            ws_s.cell(row=rr, column=1, value=d_)
+            ws_s.cell(row=rr, column=2, value="%s   (%d numbers)" % (num_ranges(ns), len(ns)))
+            ws_s.cell(row=rr, column=2).font = Font(color="8A6D00")
     wb.save(path)
     return path
 
@@ -7745,21 +8528,43 @@ def _qs_key(path):
     return os.path.normcase(os.path.normpath(os.path.abspath(str(path)))).lower()
 
 
+def _fp_units(doc, s, scan):
+    """Drawing units for the room tools, checked against the geometry: $INSUNITS is often wrong (a millimetre
+    plan saved as metres makes every tolerance 1000x too small - doors never close, slivers become rooms).
+    A unit chosen in Settings always wins. -> (factor_to_m, source text, unit label)"""
+    f, src, units = _units(doc, s)
+    if src == "User override":
+        return f, src, units
+    try:
+        from engine.units import guess_unit_to_m
+        g = guess_unit_to_m(scan.get("lines", []), f, scan.get("texts", []))
+    except Exception:
+        return f, src, units
+    if g["declared_ok"]:
+        return f, src, units
+    return g["unit_to_m"], "Geometry - %s" % g["reason"], g["name"]
+
+
 def qs_floor_rooms(doc, path, s, opts, eng):
     """Rooms of one drawing with the QS_AI_Takeoff engine -> V6 room dicts (poly, holes, area, ...)."""
-    f, _src, units = _units(doc, s)
     scan = eng["expand"](eng["scan"](doc, path))
+    f, _src, units = _fp_units(doc, s, scan)
     cfg = eng["cfg"]
     edits = {}
     for k, v in (cfg.get("edits") or {}).items():
         if _qs_key(k) == _qs_key(path):
             edits = v
     params = {k: float(cfg[k]) for k in ("side_gap_m", "snap_m", "min_width_m", "tol_m", "fill_notch_m") if k in cfg}
+    params.update({k: float(opts[k]) for k in ("side_gap_m", "snap_m", "tol_m") if opts.get(k) is not None})
     solid = [x.strip() for x in str(cfg.get("solid", "*COL*")).split(",") if x.strip()]
-    rooms, _info = eng["detect"](scan["lines"], _pats(opts["wall_layers"]), f, max_gap_m=float(opts["gap"]),
-                                 min_area_m2=float(opts["min_area"]), solid_layers=solid,
-                                 manual=edits.get("manual", ()), removed=edits.get("removed", ()),
-                                 hidden=edits.get("hidden", ()), **params)
+    opl = [x.strip() for x in str(opts.get("opening_layers") or cfg.get("openings", "*DOOR*,*WIN*,*GLAZ*"))
+           .split(",") if x.strip()]
+    walls = [p for p in _pats(opts["wall_layers"]) if not any(fnmatch.fnmatchcase(p.upper(), o.upper()) for o in opl)]
+    rooms, _info = eng["detect"](scan["lines"], walls or _pats(opts["wall_layers"]), f,
+                                 max_gap_m=float(opts["gap"]), min_area_m2=float(opts["min_area"]),
+                                 solid_layers=solid, manual=edits.get("manual", ()),
+                                 removed=edits.get("removed", ()), hidden=edits.get("hidden", ()),
+                                 opening_layers=opl, **params)
     nm = cfg.get("names") or {}
     eng["names"](rooms, scan.get("texts", []), opts.get("name_layers") or "*",
                  nm.get("tags", "*NAME*,ROOM*,SPACE*"), nm.get("mode", "largest"), nm.get("skip", True))
@@ -7771,6 +8576,78 @@ def qs_floor_rooms(doc, path, s, opts, eng):
                         holes=[list(h.coords)[:-1] for h in r.poly.interiors],
                         area=r.area_m2, perimeter=r.perim_m, name=r.name or "(unnamed)"))
     return out, f, units
+
+
+def fp_layer_pat(name):
+    """Exact layer name as a wildcard pattern ('[' / ']' are wildcard characters in fnmatch)."""
+    return "".join("[[]" if ch == "[" else "[]]" if ch == "]" else ch for ch in str(name))
+
+
+def fp_layer_inventory(doc, path, s, eng):
+    """EVERY layer of the drawing (empty ones too) with the number of line pieces the room engine sees on it
+    (block contents included) and a role guess from geometry + name. The user ticks the boundary layers from
+    this list - the auto-detect only pre-ticks."""
+    f, src, units = _units(doc, s)
+    counts = {lay.dxf.name: 0 for lay in doc.layers}
+    roles, pick = {}, []
+    if eng:
+        scan = eng["expand"](eng["scan"](doc, path))
+        f, src, units = _fp_units(doc, s, scan)
+        for ln in scan.get("lines", []):
+            if not ln.get("chord"):
+                lay = ln.get("layer") or "0"
+                counts[lay] = counts.get(lay, 0) + 1
+        try:
+            from services.drawing_intel import ROLE_LABEL, role_map, suggest_boundary_layers
+            rm = role_map(scan, f)
+            roles = {k: ROLE_LABEL.get(v.get("role", ""), "") for k, v in rm.items()}
+            pick = [x for x in suggest_boundary_layers(list(rm.values())) if x in counts]
+        except Exception:
+            pass
+    else:
+        for e in doc.modelspace().query("LINE LWPOLYLINE POLYLINE ARC"):
+            lay = e.dxf.get("layer", "0")
+            counts[lay] = counts.get(lay, 0) + 1
+    return dict(counts=counts, roles=roles, pick=pick, f=f, units=units, src=src)
+
+
+def fp_room_quantities(doc, rooms, f, q):
+    """Floor / ceiling / wall quantities per room (m, m²) from the heights the user gave.
+    Doors = door-block inserts within 0.35 m of the room outline; each takes door width off the skirting and
+    door width x height off the wall area."""
+    door_p = _pats(q.get("door_blocks", ""), default=None)
+    dw, dh = float(q.get("door_w", 0) or 0), float(q.get("door_h", 0) or 0)
+    pts = []
+    if door_p and (q.get("walls") or q.get("floor")):
+        res = PropResolver(doc, False, False)
+        for e in doc.modelspace().query("INSERT"):
+            if not _match(res.effective(e.dxf.get("name", "")), door_p):
+                continue
+            try:
+                ip = e.ocs().to_wcs(Vec3(e.dxf.get("insert", (0, 0, 0))))
+            except Exception:
+                ip = Vec3(e.dxf.get("insert", (0, 0, 0)))
+            pts.append((ip.x, ip.y))
+    snap = 0.35 / f
+    ch = float(q.get("ceil_h", 0) or 0)
+    wh = ch if (q.get("walls") and q.get("wall_to_ceiling") and ch > 0) else float(q.get("wall_h", 0) or 0)
+    for r in rooms:
+        xs, ys = [p[0] for p in r["poly"]], [p[1] for p in r["poly"]]
+        bb = (min(xs) - snap, min(ys) - snap, max(xs) + snap, max(ys) + snap)
+        r["doors"] = sum(1 for x, y in pts if bb[0] <= x <= bb[2] and bb[1] <= y <= bb[3]
+                         and _dist_to_poly((x, y), r["poly"]) <= snap)
+        if q.get("floor"):
+            r["floor"] = r["area"]
+            r["skirting"] = max(0.0, r["perimeter"] - r["doors"] * dw)
+        if q.get("ceiling"):
+            r["ceiling"] = r["area"]
+            r["ceil_h"] = ch or None
+        if q.get("walls"):
+            r["wall_h"] = wh
+            r["wall_gross"] = r["perimeter"] * wh
+            r["wall_ded"] = min(r["wall_gross"], r["doors"] * dw * dh)
+            r["wall_net"] = r["wall_gross"] - r["wall_ded"]
+    return rooms
 
 
 def _fp_material(name):
@@ -7804,9 +8681,29 @@ def fp_number_rooms(rooms, start):
     return rooms
 
 
-def fp_write_dxf(doc, rooms, layer, width_mm, f, rgb, replace, material=True):
+def _fp_label_xy(r):
+    """Point deepest inside the room (pole of inaccessibility) - where the room number text goes."""
+    try:
+        from shapely.ops import polylabel
+        pg = Polygon(r["poly"], r.get("holes") or [])
+        b = pg.bounds
+        p = polylabel(pg, tolerance=max(b[2] - b[0], b[3] - b[1]) / 200.0)
+        if pg.contains(p):
+            return float(p.x), float(p.y)
+        p = pg.representative_point()
+        return float(p.x), float(p.y)
+    except Exception:
+        xs, ys = [q[0] for q in r["poly"]], [q[1] for q in r["poly"]]
+        return sum(xs) / len(xs), sum(ys) / len(ys)
+
+
+def _fp_is_number_text(s):
+    return str(s or "").strip().lstrip("-").isdigit()
+
+
+def fp_write_dxf(doc, rooms, layer, width_mm, f, rgb, replace, material=True, text_mm=0.0):
     """Draw the polylines into an ezdxf document: global WIDTH in mm (not a lineweight), room name as Material,
-    room number r["no"] (when set) as THICKNESS."""
+    room number r["no"] (when set) as THICKNESS and - text_mm > 0 - printed as a TEXT inside the room."""
     from ezdxf.colors import rgb2int
     width = float(width_mm or 0) / 1000.0 / float(f or 0.001)
     if layer not in doc.layers:
@@ -7817,9 +8714,10 @@ def fp_write_dxf(doc, rooms, layer, width_mm, f, rgb, replace, material=True):
     ly.thaw()
     msp = doc.modelspace()
     if replace:
-        for e in list(msp.query("LWPOLYLINE")):
-            if e.dxf.layer == layer:
+        for e in list(msp.query("LWPOLYLINE TEXT")):
+            if e.dxf.layer == layer and (e.dxftype() == "LWPOLYLINE" or _fp_is_number_text(e.dxf.get("text"))):
                 msp.delete_entity(e)
+    th = float(text_mm or 0) / 1000.0 / float(f or 0.001)
     mats = {}
     for r in rooms:
         attrs = {"layer": layer, "true_color": rgb2int(rgb)}
@@ -7838,11 +8736,16 @@ def fp_write_dxf(doc, rooms, layer, width_mm, f, rgb, replace, material=True):
             attrs["thickness"] = float(r["no"])
         for ring in [r["poly"]] + list(r.get("holes", [])):
             msp.add_lwpolyline(ring, close=True, dxfattribs=attrs)
+        if th > 0 and r.get("no") is not None:
+            from ezdxf.enums import TextEntityAlignment
+            msp.add_text(str(r["no"]), height=th, dxfattribs={"layer": layer}).set_placement(
+                _fp_label_xy(r), align=TextEntityAlignment.MIDDLE_CENTER)
     return len(rooms)
 
 
-def fp_write_com(path, rooms, layer, width_mm, f, rgb, replace, save, material=True):
-    """Draw the polylines in AutoCAD itself (opens the drawing if needed), then optionally save."""
+def fp_write_com(path, rooms, layer, width_mm, f, rgb, replace, save, material=True, text_mm=0.0):
+    """Draw the polylines in AutoCAD itself (opens the drawing if needed), then optionally save.
+    text_mm > 0: the room number is also printed as a TEXT (middle-centre) inside each room, on the layer."""
     import array
     pythoncom, w32 = acad_com()
     pythoncom.CoInitialize()
@@ -7896,7 +8799,8 @@ def fp_write_com(path, rooms, layer, width_mm, f, rgb, replace, save, material=T
             for i in range(int(_cget(ms, "Count")) - 1, -1, -1):
                 try:
                     ent = _com_call(ms.Item, i)
-                    if ent.Layer == layer and ent.ObjectName == "AcDbPolyline":
+                    if ent.Layer == layer and (ent.ObjectName == "AcDbPolyline" or (
+                            ent.ObjectName == "AcDbText" and _fp_is_number_text(ent.TextString))):
                         ent.Delete()
                 except Exception:
                     continue
@@ -7926,6 +8830,20 @@ def fp_write_com(path, rooms, layer, width_mm, f, rgb, replace, save, material=T
                         pl.Thickness = float(r["no"])
                     except Exception:
                         pass
+            th = float(text_mm or 0) / 1000.0 / float(f or 0.001)
+            if th > 0 and r.get("no") is not None:
+                x, y = _fp_label_xy(r)
+                pt = w32.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, array.array("d", [x, y, 0.0]))
+                try:
+                    t = _com_call(ms.AddText, str(r["no"]), pt, th)
+                    t.Layer = layer
+                    try:
+                        t.Alignment = 10                                  # acAlignmentMiddleCenter
+                        t.TextAlignmentPoint = pt
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             made += 1
         if save:
             _com_call(doc.Save)
@@ -8279,6 +9197,13 @@ class ThemeManager:
                   background=[("disabled", blend(col, c["panel"], .6)), ("pressed", blend(col, "#000000", .2)),
                               ("active", blend(col, "#FFFFFF", .12))],
                   foreground=[("disabled", blend(fg, c["panel"], .4))])
+        # Stop (Danger) while nothing runs: a quiet grey button, not a red one that looks clickable
+        s.map("Danger.TButton",
+              background=[("disabled", c["panel"]), ("pressed", blend(c["err"], "#000000", .2)),
+                          ("active", blend(c["err"], "#FFFFFF", .12))],
+              foreground=[("disabled", c["muted"])],
+              bordercolor=[("disabled", c["border"])], lightcolor=[("disabled", c["panel"])],
+              darkcolor=[("disabled", c["panel"])])
 
         s.configure("TEntry", fieldbackground=c["entry"], foreground=c["fg"], bordercolor=c["border"],
                     lightcolor=c["entry"], darkcolor=c["entry"], padding=4, insertcolor=c["fg"])
@@ -8317,6 +9242,15 @@ class ThemeManager:
                         arrowcolor=c["muted"], lightcolor=c["card"], darkcolor=c["card"], gripcount=0)
             s.map("%s.TScrollbar" % o, background=[("active", c["accent"])])
         s.configure("TSeparator", background=c["border"])
+        # styles of the embedded FF&E review (PDF Tools > Review & preview) - same look in every theme
+        s.configure("Bold.TLabel", background=c["card"], foreground=c["fg"], font=(c["font"], 10, "bold"))
+        s.configure("Hint.TLabel", background=c["card"], foreground=c["muted"], font=(c["font"], 9))
+        s.configure("Nav.TButton", background=blend(c["card"], c["fg"], .06), foreground=c["fg"],
+                    bordercolor=c["border"], lightcolor=c["card"], darkcolor=c["card"], padding=(10, 5),
+                    font=(c["font"], 10))
+        s.map("Nav.TButton", background=[("disabled", c["panel"]), ("pressed", c["sel"]),
+                                         ("active", blend(c["card"], c["accent"], .18))],
+              foreground=[("disabled", c["muted"])], bordercolor=[("active", c["accent"])])
         self.root.configure(bg=c["bg"])
         for cb in list(self.listeners):
             try:
@@ -8964,12 +9898,35 @@ PREVIEW_PALETTE = ("#4C8DF6", "#2FBF71", "#E5484D", "#E0B03A", "#A371F7", "#22C3
                    "#8BC34A", "#5C6BC0", "#26A69A", "#FF7043", "#AB47BC", "#29B6F6", "#D4E157", "#EC407A")
 
 
+def _clip_poly(pts, xa, ya, xb, yb):
+    """Sutherland-Hodgman: clip a polygon [(x, y)] to the rectangle xa..xb, ya..yb."""
+    for inside, cut in ((lambda p: p[0] >= xa, lambda p, q: (xa, p[1] + (q[1] - p[1]) * (xa - p[0]) / (q[0] - p[0]))),
+                        (lambda p: p[0] <= xb, lambda p, q: (xb, p[1] + (q[1] - p[1]) * (xb - p[0]) / (q[0] - p[0]))),
+                        (lambda p: p[1] >= ya, lambda p, q: (p[0] + (q[0] - p[0]) * (ya - p[1]) / (q[1] - p[1]), ya)),
+                        (lambda p: p[1] <= yb, lambda p, q: (p[0] + (q[0] - p[0]) * (yb - p[1]) / (q[1] - p[1]), yb))):
+        out = []
+        for k in range(len(pts)):
+            p, q = pts[k - 1], pts[k]
+            if inside(q):
+                if not inside(p):
+                    out.append(cut(p, q))
+                out.append(q)
+            elif inside(p):
+                out.append(cut(p, q))
+        pts = out
+        if not pts:
+            break
+    return pts
+
+
 class FacadePreview(ttk.Frame):
     """CAD preview of the facade takeoff - '3D' (orbit the whole building) or one 'Elevation' per facade.
     Regions are drawn as quads in their own plane (from their bounding boxes), coloured by Type / Material /
     Layer / Subcontractor, with the hyperlink numbers on the walls.
-      wheel = zoom · drag = pan · Shift+wheel / Shift+drag / right-drag = orbit (3D) · Ctrl+wheel = tilt
-      double-click = fit · arrows = orbit · + / - = zoom · click = the region's Excel line"""
+      wheel = zoom · drag = pan · Shift+wheel / Shift+drag / right-drag = orbit (3D) · Alt+wheel = tilt
+      double-click = fit · arrows = orbit · + / - = zoom · click = the region's Excel line · hover = details
+    Faces are shaded by their direction (one light from the south-west, above), the 3D view stands on a
+    ground grid, and the clicked region stays highlighted while you orbit / zoom."""
 
     def __init__(self, master, app):
         super().__init__(master, style="Card.TFrame")
@@ -8980,6 +9937,9 @@ class FacadePreview(ttk.Frame):
         self._drag = None
         self._job = None
         self._quads = None
+        self._sel = None
+        self._selset = []                 # selected rows (in the Excel) - highlighted, summed in the card
+        self._tip_job = None
         self.v_dwg = tk.StringVar()
         self.v_mode = tk.StringVar(value="3D")
         self.v_fac = tk.StringVar()
@@ -9019,8 +9979,10 @@ class FacadePreview(ttk.Frame):
         self.cv.pack(fill="both", expand=True)
         self.legend = tk.Canvas(self, highlightthickness=0, bd=0, height=26)
         self.legend.pack(fill="x", pady=(4, 0))
-        self.lbl = ttk.Label(self, text="Wheel = zoom · drag = pan · Shift+wheel / Shift+drag / right-drag = orbit · "
-                                        "Ctrl+wheel = tilt · double-click = fit · click a region = its Excel line",
+        self.lbl = ttk.Label(self, text="Wheel = zoom · middle drag = pan · Shift+middle drag / Shift+wheel / right-drag = "
+                                        "orbit · "
+                                        "Alt+wheel = tilt · click = select · drag = window select · Ctrl+click = add · "
+                                        "double-click = the whole number · Esc = clear · Ctrl+C = copy",
                              style="CardMuted.TLabel")
         self.lbl.pack(fill="x", pady=(2, 0))
         cv = self.cv
@@ -9028,17 +9990,26 @@ class FacadePreview(ttk.Frame):
         cv.bind("<Map>", lambda e: self._later_fit() if getattr(self, "_dirty", True) else None)
         cv.bind("<MouseWheel>", self._wheel)
         cv.bind("<Shift-MouseWheel>", lambda e: self._orbit(8 if e.delta > 0 else -8, 0))
-        cv.bind("<Control-MouseWheel>", lambda e: self._orbit(0, 5 if e.delta > 0 else -5))
+        cv.bind("<Control-MouseWheel>", self._wheel)                 # touch-pad pinch = Ctrl+wheel: zoom
+        cv.bind("<Alt-MouseWheel>", lambda e: self._orbit(0, 5 if e.delta > 0 else -5))
         cv.bind("<Button-4>", lambda e: self._orbit(8, 0) if e.state & 1 else self._wheel(e, 1))
         cv.bind("<Button-5>", lambda e: self._orbit(-8, 0) if e.state & 1 else self._wheel(e, -1))
+        # AutoCAD-like: wheel = zoom · middle drag = pan · Shift + middle drag = orbit · left click = select ·
+        # left drag = window (→) / crossing (←) selection · Ctrl / Shift + click = add / remove · Esc = clear
         cv.bind("<ButtonPress-1>", self._press)
         cv.bind("<B1-Motion>", self._motion)
         cv.bind("<ButtonRelease-1>", self._release)
+        cv.bind("<ButtonPress-2>", lambda e: self._press(e, "orbit" if e.state & 1 else "pan"))
+        cv.bind("<ButtonPress-3>", lambda e: self._press(e, "orbit"))
         for b_ in ("2", "3"):
-            cv.bind("<ButtonPress-%s>" % b_, lambda e, b_=b_: self._press(e, "orbit" if b_ == "3" else "pan"))
             cv.bind("<B%s-Motion>" % b_, self._motion)
             cv.bind("<ButtonRelease-%s>" % b_, lambda e: self._end_drag())
-        cv.bind("<Double-Button-1>", lambda e: self.fit())
+        cv.bind("<Double-Button-1>", self._dbl)
+        cv.bind("<Escape>", lambda e: self._sel_set([]))
+        cv.bind("<Control-c>", lambda e: self._sel_copy())
+        cv.bind("<Control-a>", lambda e: self._sel_set([r for _s, r, _q in (self._quads or []) if _s]))
+        cv.bind("<Motion>", self._hover)
+        cv.bind("<Leave>", lambda e: cv.delete("tip"))
         cv.bind("<Enter>", lambda e: cv.focus_set())
         for key, (da, de) in (("<Left>", (-10, 0)), ("<Right>", (10, 0)), ("<Up>", (0, 6)), ("<Down>", (0, -6))):
             cv.bind(key, lambda e, da=da, de=de: self._orbit(da, de))
@@ -9061,6 +10032,7 @@ class FacadePreview(ttk.Frame):
     def set_rows(self, rows, off=()):
         """rows = ft['rows'] (in the Excel) · off = raw regions left out by the layer / material selection."""
         self.rows, self.off = list(rows), list(off)
+        self._selset, self._sel = [], None
         dwgs = sorted({r["drawing"] for r in self.rows} | {r["drawing"] for r in self.off})
         self.cb_dwg.configure(values=dwgs)
         if self.v_dwg.get() not in dwgs:
@@ -9159,24 +10131,105 @@ class FacadePreview(ttk.Frame):
         self.az, self.el = math.radians(az), math.radians(el)
         self.fit()
 
+    # ---- geometry cache (numpy): the projection, culling, sort and level-of-detail run as array maths,
+    #      so 25-30k regions orbit / zoom / pan without stalling the window
+    def _geom(self):
+        import numpy as np
+        if self._quads is None:
+            self._quads = self._collect()
+        g = getattr(self, "_g", None)
+        if g is not None and g["id"] is self._quads:
+            return g
+        qs = self._quads
+        n = len(qs)
+        Q = np.array([[(p[0], p[1], p[2]) for p in q] for _s, _r, q in qs], float).reshape(n, 4, 3)
+        order = {"Wall": 0, "Outline step": 1, "Opening": 2, "Border": 3}
+        kinds = [r.get("kind") or t3_kind(r["layer"]) for _s, r, _q in qs]
+        nums = {}
+        gid = np.array([nums.setdefault(r["number"], len(nums)) if r.get("number") else -1 for _s, r, _q in qs],
+                       np.int64)
+        # shade per face: one light from the south-west, above - walls facing N/S lit, E/W in shade (3D view)
+        nrm = np.cross(Q[:, 1] - Q[:, 0], Q[:, 3] - Q[:, 0]) if n else np.zeros((0, 3))
+        ln = np.linalg.norm(nrm, axis=1) if n else np.zeros(0)
+        light = np.array([-0.35, -0.85, 0.40])
+        light /= np.linalg.norm(light)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            sh = np.where(ln > 1e-12, np.abs(nrm @ light) / np.where(ln > 1e-12, ln, 1), 0.6) if n else ln
+        self._g = g = dict(id=qs, Q=Q, kinds=kinds, gid=gid, ng=len(nums), sh=np.round(sh, 2).tolist(),
+                           ord=np.array([order.get(k_, 0) for k_ in kinds], np.int8),
+                           wall=np.array([k_ == "Wall" for k_ in kinds], bool),
+                           pk=None, P=None, sk=None, sty=None)
+        return g
+
+    def _pnp(self, g):
+        """Projected corners X, Y (n, 4) and depth D (n, 4) for the current view - cached per view."""
+        import numpy as np
+        key = (self.v_mode.get(), self.v_fac.get(), round(self.az, 7), round(self.el, 7))
+        if g["pk"] == key:
+            return g["P"]
+        Q = g["Q"]
+        px, py, pz = Q[..., 0], Q[..., 1], Q[..., 2]
+        if self.v_mode.get() == "Elevation":
+            fac = self.v_fac.get().split("  ")[0]
+            if fac in FACADE_DIRS:
+                a_ = math.radians(45.0 * FACADE_DIRS.index(fac))
+                nx, ny = math.sin(a_), math.cos(a_)
+                P = (-ny * px + nx * py, pz, -(nx * px + ny * py))
+            else:
+                P = (px, py, pz)
+        else:
+            ca, sa, ce, se = math.cos(self.az), math.sin(self.az), math.cos(self.el), math.sin(self.el)
+            yy = sa * px + ca * py
+            P = (ca * px - sa * py, ce * pz + se * yy, ce * yy - se * pz)
+        g["pk"], g["P"] = key, tuple(np.asarray(a, float) for a in P)
+        return g["P"]
+
+    def _styles(self, g):
+        """Per-region Tcl options (outline / fill) + the legend, cached per colour scheme."""
+        shade3d = self.v_mode.get() == "3D"
+        key = (self.v_col.get(), self.bgc, self.dark, shade3d)
+        if g["sk"] == key:
+            return g["sty"]
+        cols, keys = {}, []
+        grey = "#3a3f47" if self.dark else "#d0d4da"
+        sty = []
+        typ = self.v_col.get() == "Type"
+        fills = {}
+        for (src, r, _q), kind, sh in zip(g["id"], g["kinds"], g["sh"]):
+            if not src:
+                sty.append(" -outline %s -fill {} -dash {3 3} -tags g" % grey)
+                continue
+            k_ = self._key(r)
+            if k_ not in cols:
+                keys.append(k_)
+                cols[k_] = TYPE_COLORS.get(k_) if typ and k_ in TYPE_COLORS else \
+                    PREVIEW_PALETTE[len(cols) % len(PREVIEW_PALETTE)]
+            col = cols[k_]
+            wall = kind == "Wall"
+            a_ = .30 if wall else .62
+            if shade3d:                                   # lit faces brighter, faces turned away darker
+                a_ = min(.95, a_ * (0.45 + 0.95 * sh))
+                col_o = blend(col, "#000000", .25) if not self.dark else col
+            else:
+                col_o = col
+            fk = (col, round(a_, 3))
+            if fk not in fills:
+                fills[fk] = blend(self.bgc, col, a_)
+            sty.append(" -outline %s -width %d -fill %s -tags g" % (col_o, 1 if wall else 2, fills[fk]))
+        g["sk"], g["sty"] = key, (sty, cols, keys, grey)
+        return g["sty"]
+
     def fit(self):
         if not self.cv.winfo_ismapped():               # hidden (table view): draw when it is shown
             self._dirty = True
             return
         self._dirty = False
-        if self._quads is None:
-            self._quads = self._collect()
-        P = self._proj()
+        g = self._geom()
         W, H = max(50, self.cv.winfo_width()), max(50, self.cv.winfo_height())
-        if self._quads:
-            xs, ys = [], []
-            for _s, _r, q in self._quads:
-                for p in q:
-                    x, y, _d = P(p)
-                    xs.append(x)
-                    ys.append(y)
-            x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-            self.k = 0.92 * min(W / max(x1 - x0, 1e-9), H / max(y1 - y0, 1e-9))
+        if len(g["Q"]):
+            X, Y, _D = self._pnp(g)
+            x0, x1, y0, y1 = float(X.min()), float(X.max()), float(Y.min()), float(Y.max())
+            self.k = self._k_fit = 0.92 * min(W / max(x1 - x0, 1e-9), H / max(y1 - y0, 1e-9))
             self.ox = W / 2 - self.k * (x0 + x1) / 2
             self.oy = H / 2 + self.k * (y0 + y1) / 2
         self.draw()
@@ -9192,13 +10245,12 @@ class FacadePreview(ttk.Frame):
         self.fit() if self._quads is None else self._refit_centre(W, H)
 
     def _refit_centre(self, W, H):
-        P = self._proj()
-        if not self._quads:
+        g = self._geom()
+        if not len(g["Q"]):
             return self.draw()
-        xs = [P(p)[0] for _s, _r, q in self._quads[:: max(1, len(self._quads) // 400)] for p in q]
-        ys = [P(p)[1] for _s, _r, q in self._quads[:: max(1, len(self._quads) // 400)] for p in q]
-        self.ox = W / 2 - self.k * (min(xs) + max(xs)) / 2
-        self.oy = H / 2 + self.k * (min(ys) + max(ys)) / 2
+        X, Y, _D = self._pnp(g)
+        self.ox = W / 2 - self.k * (float(X.min()) + float(X.max())) / 2
+        self.oy = H / 2 + self.k * (float(Y.min()) + float(Y.max())) / 2
         self.draw(fast=True)
 
     def _key(self, r):
@@ -9212,8 +10264,16 @@ class FacadePreview(ttk.Frame):
             return max(sh, key=lambda x: x[1])[0] if sh else "(no split)"
         return r.get("kind") or t3_kind(r["layer"])
 
+    FAST_CAP = 1600          # regions drawn while the view moves (the biggest on screen); all of them at rest
+
+    def _later_draw(self, ms=220):
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(ms, self.draw)
+
     def draw(self, fast=False):
-        """fast = while orbiting / panning: a thinned picture; the full one follows when the mouse rests."""
+        """fast = while orbiting: only the biggest regions; the full picture follows when the mouse rests."""
+        import numpy as np
         if self._job:
             self.after_cancel(self._job)
             self._job = None
@@ -9223,97 +10283,121 @@ class FacadePreview(ttk.Frame):
             return
         cv.delete("all")
         self.items = {}
-        if self._quads is None:
-            self._quads = self._collect()
-        qs = self._quads
-        if not qs:
+        g = self._geom()
+        qs = g["id"]
+        n = len(qs)
+        if not n:
             cv.create_text(max(50, cv.winfo_width()) / 2, max(50, cv.winfo_height()) / 2, fill=self.fgc,
                            text="Run a facade takeoff to see the regions here", font=self.app.theme.font(11))
             self.legend.delete("all")
             return
-        if fast and len(qs) > 3000:
-            step = len(qs) // 3000 + 1
-            qs = [q for i, q in enumerate(qs) if i % step == 0 or (q[0] and (q[1].get("kind") or "Wall") != "Wall")]
-            self._job = self.after(180, self.draw)
-        P = self._proj()
+        X, Y, D = self._pnp(g)
+        sty, cols, keys, grey = self._styles(g)
         k, ox, oy = self.k, self.ox, self.oy
-        cols, keys = {}, []
-        for src, r, _q in qs:
-            if src:
-                k_ = self._key(r)
-                if k_ not in cols:
-                    keys.append(k_)
-                    cols[k_] = TYPE_COLORS.get(k_) if self.v_col.get() == "Type" and k_ in TYPE_COLORS else \
-                        PREVIEW_PALETTE[len(cols) % len(PREVIEW_PALETTE)]
-        grey = "#3a3f47" if self.dark else "#d0d4da"
-        order = {"Wall": 0, "Outline step": 1, "Opening": 2, "Border": 3}
-        tris, wdep = [], {}
-        for src, r, q in qs:
-            pp = [P(p) for p in q]
-            depth = sum(p_[2] for p_ in pp) / 4
-            kind = r.get("kind") or t3_kind(r["layer"])
-            if kind == "Wall" and r.get("number"):
-                wdep[r["number"]] = max(wdep.get(r["number"], -1e300), depth)
-            tris.append([depth, order.get(kind, 0), src, r, kind, pp])
-        for t_ in tris:                       # openings / borders lie in their wall's plane: draw them on it
-            if t_[4] != "Wall" and t_[3].get("number") in wdep:
-                t_[0] = wdep[t_[3]["number"]]
-            t_[0] = round(-t_[0], 2)
-        tris.sort(key=lambda t_: (t_[0], t_[1]))          # far → near, walls under their openings
-        W, H = cv.winfo_width(), cv.winfo_height()
+        W, H = max(50, cv.winfo_width()), max(50, cv.winfo_height())
+        SX = ox + k * X
+        SY = oy - k * Y
+        x0, x1, y0, y1 = SX.min(1), SX.max(1), SY.min(1), SY.max(1)
+        w_, h_ = x1 - x0, y1 - y0
+        wall = g["wall"]
+        vis = (x1 >= 0) & (x0 <= W) & (y1 >= 0) & (y0 <= H) & ~((w_ < 1.2) & (h_ < 1.2))
+        if n > 9000:                                     # big views: openings under 2.5 px are noise
+            vis &= ~(~wall & (w_ < 2.5) & (h_ < 2.5))
+        sel = np.flatnonzero(vis)
+        if fast and len(sel) > self.FAST_CAP:
+            area = (w_ * h_)[sel]
+            sel = sel[np.argpartition(-area, self.FAST_CAP)[:self.FAST_CAP]]
+        if fast:
+            self._later_draw()
+        # depth: openings / borders lie in their wall's plane, so they take the wall's depth (drawn on it)
+        dq = D.mean(1)
+        gid = g["gid"]
+        if g["ng"]:
+            m = wall & (gid >= 0)
+            gd = np.full(g["ng"], -np.inf)
+            np.maximum.at(gd, gid[m], dq[m])
+            o = ~wall & (gid >= 0)
+            v = np.where(o, gd[np.where(gid >= 0, gid, 0)], -np.inf)
+            dq = np.where(o & (v > -np.inf), v, dq)
+        key0 = np.round(-dq[sel], 2)
+        o_ = np.lexsort((g["ord"][sel], key0))
+        sel, key0 = sel[o_], key0[o_]                      # far → near, walls under their openings
         # one Tcl script for all regions: a Tk call per polygon would hand the GIL to a busy worker thread
-        # (Excel writer) 25,000 times - that was the freeze. Item ids are sequential, so they map back to rows.
+        # (Excel writer) 25,000 times - that was the freeze. Item ids are counted, so they map back to rows.
+        if self.v_mode.get() == "3D":
+            self._ground(self._proj(), k, ox, oy)
         wpath = str(cv)
         first = int(cv.create_line(0, 0, 0, 0))
         cv.delete(first)
-        cmds, shown, labels = [], [], []
-        many = len(tris) > 9000
-        for _d, _o, src, r, kind, pp in tris:
-            xy = []
-            for x, y, _z in pp:
-                xy += [ox + k * x, oy - k * y]
-            xs_, ys_ = xy[0::2], xy[1::2]
-            if max(xs_) < 0 or min(xs_) > W or max(ys_) < 0 or min(ys_) > H:
+        C = np.empty((len(sel), 8))
+        C[:, 0::2] = SX[sel]
+        C[:, 1::2] = SY[sel]
+        # deep zoom: corners thousands of px off screen overflow the 16-bit window-system coordinates and the
+        # polygon is drawn wrong (spikes / missing fill) - clip those few to a margin around the canvas
+        M = 400.0
+        far = np.flatnonzero((np.abs(C) > 15000).any(1)).tolist()
+        fmt = wpath + " create polygon " + " ".join(["%.1f"] * 8)
+        cl = C.tolist()
+        polys = [fmt % tuple(c) for c in cl]
+        for j in far:
+            pts = _clip_poly(list(zip(cl[j][0::2], cl[j][1::2])), -M, -M, W + M, H + M)
+            polys[j] = (wpath + " create polygon " + " ".join("%.1f %.1f" % p for p in pts)) if len(pts) >= 3 \
+                else None
+        labels = self.v_num.get() and not fast
+        if labels:
+            lab = wall[sel] & (w_[sel] > 22) & (h_[sel] > 12)
+            fnt = self.app.theme.font(8, "bold")
+            fspec = "{%s} %d %s" % (fnt[0], fnt[1], fnt[2] if len(fnt) > 2 else "normal")
+            # number at the middle of the wall's visible part (stays on screen when zoomed into a big wall)
+            lx = ((np.clip(x0[sel], 0, W) + np.clip(x1[sel], 0, W)) / 2).tolist()
+            ly = ((np.clip(y0[sel], 0, H) + np.clip(y1[sel], 0, H)) / 2).tolist()
+            lab = lab.tolist()
+        # numbers go in depth order with their wall (on top of its openings, under nearer walls), so the
+        # numbers of hidden back walls no longer show through the front
+        cmds, items, pend, seen = [], {}, [], set()
+        cid, curk = first + 1, None
+        for j, (i, kq) in enumerate(zip(sel.tolist(), key0.tolist())):
+            if pend and kq != curk:
+                cmds += pend
+                cid += len(pend)
+                pend = []
+            curk = kq
+            if polys[j] is None:
                 continue
-            w_, h_ = max(xs_) - min(xs_), max(ys_) - min(ys_)
-            if (w_ < 1.2 and h_ < 1.2) or (many and kind != "Wall" and w_ < 2.5 and h_ < 2.5):
-                continue                                          # smaller than a pixel (or two, in big views)
-            co = " ".join("%.1f" % v for v in xy)
-            if not src:
-                cmds.append("%s create polygon %s -outline %s -fill {} -dash {3 3}" % (wpath, co, grey))
-            else:
-                col = cols[self._key(r)]
-                wall = kind == "Wall"
-                cmds.append("%s create polygon %s -outline %s -width %d -fill %s" % (
-                    wpath, co, col, 1 if wall else 2, blend(self.bgc, col, .30 if wall else .62)))
-                if wall and self.v_num.get() and r.get("number") and not fast and w_ > 22 and h_ > 12:
-                    labels.append((sum(xs_) / 4, sum(ys_) / 4, r["number"]))
-            shown.append((src, r))
+            cmds.append(polys[j] + sty[i])
+            src, r, _q = qs[i]
+            items[cid] = (src, r)
+            cid += 1
+            if labels and lab[j] and src and r.get("number"):
+                num = r["number"]
+                key = (round(lx[j] / 18), round(ly[j] / 12), num)
+                if key not in seen:
+                    seen.add(key)
+                    pend.append("%s create text %.1f %.1f -text {%s} -fill %s -font {%s} -tags g" % (
+                        wpath, lx[j], ly[j], re.sub(r"[{}\\\[\]$\"]", "", str(num)), self.fgc, fspec))
+        cmds += pend
         if cmds:
             self.tk.eval("\n".join(cmds))
-        self.items = {first + 1 + i: v for i, v in enumerate(shown)}
-        seen, tcmd = set(), []
-        fnt = self.app.theme.font(8, "bold")
-        fspec = "{%s} %d %s" % (fnt[0], fnt[1], fnt[2] if len(fnt) > 2 else "normal")
-        for x, y, num in labels:
-            key = (round(x / 18), round(y / 12), num)
-            if key not in seen:
-                seen.add(key)
-                txt = re.sub(r"[{}\\\[\]$\"]", "", str(num))
-                tcmd.append("%s create text %.1f %.1f -text {%s} -fill %s -font {%s}" % (wpath, x, y, txt, self.fgc,
-                                                                                       fspec))
-        if tcmd:
-            self.tk.eval("\n".join(tcmd))
+        self.items = items
+        rid = {}                                          # row -> its canvas items (hover / highlight)
+        for it, (_s, r) in items.items():
+            rid.setdefault(id(r), []).append(it)
+        self._rid = rid
+        if self._selset:                                  # the selection stays highlighted, card on top
+            self._sel_paint()
         # compass / axis triad (3D)
         if self.v_mode.get() == "3D":
+            P = self._proj()
             cx, cy, L = 40, H - 40, 22
             for vec, name, col in ((Vec3(1, 0, 0), "E", "#E5484D"), (Vec3(0, 1, 0), "N", "#2FBF71"),
                                    (Vec3(0, 0, 1), "Z", "#4C8DF6")):
                 x, y, _d = P(vec)
-                cv.create_line(cx, cy, cx + L * x, cy - L * y, fill=col, width=2, arrow="last")
+                cv.create_line(cx, cy, cx + L * x, cy - L * y, fill=col, width=2, arrow="last", tags="hud")
                 cv.create_text(cx + (L + 8) * x, cy - (L + 8) * y, text=name, fill=col,
-                               font=self.app.theme.font(8, "bold"))
-        # legend
+                               font=self.app.theme.font(8, "bold"), tags="hud")
+        if fast and getattr(self, "_lg_key", None) == (id(qs), g["sk"]):
+            return                                        # legend unchanged while moving
+        self._lg_key = (id(qs), g["sk"])
         lg = self.legend
         lg.delete("all")
         x = 6
@@ -9328,20 +10412,36 @@ class FacadePreview(ttk.Frame):
                            fill=self.app.theme.c["muted"], font=self.app.theme.font(8))
 
     def _zoom_at(self, x, y, f):
+        """Zoom about the cursor. In: scale what is drawn (instant). Out: a quick redraw, so the regions coming
+        into view appear at once. The sharp full picture follows when the wheel rests."""
+        kf = getattr(self, "_k_fit", None) or self.k
+        f = max(kf / 8 / self.k, min(kf * 4000 / self.k, f))       # from 1/8 of 'Fit' to 4000x
+        if abs(f - 1) < 1e-6:
+            return
+        self.cv.delete("tip")
         self.ox = x - f * (x - self.ox)
         self.oy = y - f * (y - self.oy)
         self.k *= f
-        self.draw(fast=True)
+        if f > 1 and self.cv.find_withtag("g"):
+            self.cv.scale("g", x, y, f, f)
+            self._later_draw(150)
+        else:
+            self.draw(fast=True)
 
     def _wheel(self, e, d=None):
-        d = d if d is not None else (1 if e.delta > 0 else -1)
-        self._zoom_at(e.x, e.y, 1.2 if d > 0 else 1 / 1.2)
+        """Mouse wheel / touch-pad: the zoom follows the size of the scroll (a touch-pad sends many small steps)."""
+        if d is None:
+            d = max(-3.0, min(3.0, e.delta / 120.0)) if e.delta else 0
+        if d:
+            self._zoom_at(e.x, e.y, 1.2 ** d)
 
     def _press(self, e, how=None):
         self.cv.focus_set()
-        if how is None:
-            how = "orbit" if (e.state & 1) else "pan"          # Shift + drag = orbit
+        self.cv.delete("tip")
+        if how is None:                                   # left button
+            how = "orbit" if (e.state & 1) else ("pan" if e.state & 4 else "box")   # Shift = orbit, Ctrl = pan
         self._drag = (e.x, e.y, self.ox, self.oy, False, how, self.az, self.el)
+        self._mods = e.state
 
     def _motion(self, e):
         if not self._drag:
@@ -9350,44 +10450,289 @@ class FacadePreview(ttk.Frame):
         if abs(e.x - x) + abs(e.y - y) <= 3 and not _m:
             return
         self._drag = (x, y, ox, oy, True, how, az, el)
+        if how == "box":                                  # window (→, solid) / crossing (←, dashed)
+            cv = self.cv
+            cv.delete("box")
+            win = e.x >= x
+            col = self.app.theme.c["accent"] if win else self.app.theme.c.get("ok", "#2FBF71")
+            cv.create_rectangle(x, y, e.x, e.y, outline=col, width=1.5, dash=() if win else (5, 3),
+                                fill=blend(self.bgc, col, .10), stipple="gray25", tags="box")
+            return
         if how == "orbit":
             if self.v_mode.get() != "3D":
                 self.v_mode.set("3D")
                 self._quads = None
             self.az = az + (e.x - x) * 0.008
             self.el = max(math.radians(-89.9), min(math.radians(89.9), el + (e.y - y) * 0.008))
+            if not getattr(self, "_orb_job", None):       # coalesce: one redraw per burst of mouse events
+                self._orb_job = self.after_idle(self._orb_apply)
+        else:                                             # pan = move what is drawn (instant)
+            nx, ny = ox + e.x - x, oy + e.y - y
+            self.cv.move("g", nx - self.ox, ny - self.oy)
+            self.ox, self.oy = nx, ny
+            self._later_draw(250)
+
+    def _orb_apply(self):
+        self._orb_job = None
+        if self._drag:
             self._refit_centre(max(50, self.cv.winfo_width()), max(50, self.cv.winfo_height()))
-        else:
-            self.ox, self.oy = ox + e.x - x, oy + e.y - y
-            self.draw(fast=True)
 
     def _end_drag(self):
-        self._drag = None
-        self.draw()
-
-    def _release(self, e):
+        if getattr(self, "_orb_job", None):
+            self.after_cancel(self._orb_job)
+            self._orb_job = None
         moved = self._drag[4] if self._drag else False
         self._drag = None
         if moved:
             self.draw()
+
+    def _ground(self, P, k, ox, oy):
+        """Ground grid under the building (3D): 10 x 10 cells over the plan extent at the lowest level, plus a
+        soft footprint - gives the eye a floor to read heights and depth from."""
+        qs = self._quads or []
+        if not qs:
             return
+        bb = getattr(self, "_bb", None)
+        if bb is None or bb[0] is not qs:
+            pts = [p for _s, _r, q in qs[:: max(1, len(qs) // 2000)] for p in q]
+            xs, ys, zs = [p.x for p in pts], [p.y for p in pts], [p.z for p in pts]
+            bb = self._bb = (qs, min(xs), min(ys), max(xs), max(ys), min(zs))
+        _q, x0, y0, x1, y1, z0 = bb
+        m = 0.08 * max(x1 - x0, y1 - y0, 1e-9)
+        x0, y0, x1, y1 = x0 - m, y0 - m, x1 + m, y1 + m
+        cv = self.cv
+
+        def S(x, y):
+            a, b_, _d = P((x, y, z0))
+            return ox + k * a, oy - k * b_
+        grid = blend(self.bgc, self.fgc, .10)
+        edge = blend(self.bgc, self.fgc, .22)
+        foot = [v for xy in (S(x0, y0), S(x1, y0), S(x1, y1), S(x0, y1)) for v in xy]
+        cv.create_polygon(*foot, fill=blend(self.bgc, self.fgc, .04), outline=edge, tags="g")
+        for i in range(1, 10):
+            t = i / 10.0
+            xa = x0 + (x1 - x0) * t
+            ya = y0 + (y1 - y0) * t
+            cv.create_line(*S(xa, y0), *S(xa, y1), fill=grid, tags="g")
+            cv.create_line(*S(x0, ya), *S(x1, ya), fill=grid, tags="g")
+
+    def _highlight(self, r):
+        self.cv.delete("hl")
+        for it in getattr(self, "_rid", {}).get(id(r), ()):
+            try:
+                self.cv.create_polygon(*self.cv.coords(it), outline=self.app.theme.c["accent"], fill="",
+                                       width=3, tags=("hl", "g"))
+            except tk.TclError:
+                pass
+
+    def _hover(self, e):
+        """Details of the region under the mouse in a chip (top-left) - no click needed."""
+        if self._drag:
+            return
+        if self._tip_job:
+            self.after_cancel(self._tip_job)
+        self._tip_job = self.after(45, lambda: self._tip(e.x, e.y))
+
+    def _tip(self, x, y):
+        self._tip_job = None
+        cv = self.cv
+        cv.delete("tip")
+        hits = [i for i in cv.find_overlapping(x - 1, y - 1, x + 1, y + 1) if i in self.items]
+        if not hits:
+            return
+        src, r = self.items[hits[-1]]
+        c = self.app.theme.c
+        kind = r.get("kind") or t3_kind(r["layer"])
+        lines = ["No. %s  ·  %s%s" % (r.get("number") or "-", kind, "" if src else "  ·  not in the Excel"),
+                 "%s m²  ·  %s" % (fmt_num(r["area"]), r["layer"])]
+        if r.get("material"):
+            lines.append(str(r["material"])[:60])
+        if src and kind == "Wall" and r.get("net") is not None:
+            lines.append("net %s m²  (+ %s  − %s)" % (fmt_num(r.get("net", 0)), fmt_num(r.get("add", 0)),
+                                                       fmt_num(r.get("ded", 0))))
+        t = cv.create_text(16, 14, anchor="nw", text=chr(10).join(lines), fill=c["fg"],
+                           font=self.app.theme.font(9), tags="tip")
+        b = cv.bbox(t)
+        box = cv.create_rectangle(b[0] - 9, b[1] - 6, b[2] + 9, b[3] + 6, fill=c["card"], outline=c["accent"],
+                                  width=1, tags="tip")
+        cv.tag_lower(box, t)
+        for it in getattr(self, "_rid", {}).get(id(r), ()):     # outline the hovered region
+            cv.create_polygon(*cv.coords(it), outline=c["accent2"], fill="", width=2, tags="tip")
+
+    def _release(self, e):
+        d = self._drag
+        moved = d[4] if d else False
+        add = bool(getattr(self, "_mods", 0) & 5)         # Ctrl or Shift held = add / remove
+        if d and d[5] == "box" and moved:
+            self.cv.delete("box")
+            self._drag = None
+            picked = self._box_pick(d[0], d[1], e.x, e.y)
+            return self._sel_set(self._merge(picked, add, toggle=False))
+        if moved:
+            return self._end_drag()
+        self._drag = None
         hits = [i for i in self.cv.find_overlapping(e.x - 1, e.y - 1, e.x + 1, e.y + 1) if i in self.items]
         if not hits:
+            if not add:
+                self._sel_set([])
             return
         src, r = self.items[hits[-1]]                 # the top-most (nearest, openings over their wall)
         if not src:
             self.lbl.configure(text="No. %s · %s · %s m² - not in the Excel (left out by the selection)" % (
                 r.get("number") or "-", r["layer"], fmt_num(r["area"])))
             return
-        self.cv.delete("hl")
-        for it, (s_, rr) in self.items.items():
-            if s_ and rr is r:
-                self.cv.create_polygon(*self.cv.coords(it), outline=self.app.theme.c["accent"], fill="", width=3,
-                                       tags="hl")
-        same = sum(1 for x in self.rows if x["drawing"] == r["drawing"] and x.get("number") == r.get("number"))
-        self.lbl.configure(text="No. %s (%d regions)  ·  %s  ·  %s  ·  %s m²  ·  %s  ·  + %s  − %s  = net %s m²  ·  %s" % (
-            r.get("number") or "-", same, r["layer"], r.get("kind", ""), fmt_num(r["area"]), r.get("rule", ""),
-            fmt_num(r.get("add", 0)), fmt_num(r.get("ded", 0)), fmt_num(r.get("net", 0)), r.get("material", "")))
+        self._sel_set(self._merge([r], add, toggle=True))
+
+    # ---- selection
+    def _merge(self, picked, add, toggle):
+        if not add:
+            return picked
+        cur = list(self._selset)
+        ids = {id(x) for x in cur}
+        for r in picked:
+            if id(r) in ids:
+                if toggle:
+                    cur = [x for x in cur if x is not r]
+            else:
+                cur.append(r)
+        return cur
+
+    def _dbl(self, e):
+        """Double-click a region = every region with its hyperlink number (wall + openings + borders);
+        on empty space = fit."""
+        hits = [i for i in self.cv.find_overlapping(e.x - 1, e.y - 1, e.x + 1, e.y + 1) if i in self.items]
+        if not hits:
+            return self.fit()
+        src, r = self.items[hits[-1]]
+        if not src or not r.get("number"):
+            return
+        same = [x for s_, x, _q in (self._quads or []) if s_ and x.get("drawing") == r.get("drawing") and
+                x.get("number") == r.get("number")]
+        self._sel_set(same)
+
+    def _box_pick(self, x0, y0, x1, y1):
+        """Window (dragged left → right): regions completely inside. Crossing (right → left): touching."""
+        import numpy as np
+        g = self._geom()
+        if not len(g["Q"]):
+            return []
+        X, Y, _D = self._pnp(g)
+        SX, SY = self.ox + self.k * X, self.oy - self.k * Y
+        xa, xb, ya, yb = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+        if x1 >= x0:
+            m = (SX.min(1) >= xa) & (SX.max(1) <= xb) & (SY.min(1) >= ya) & (SY.max(1) <= yb)
+        else:
+            m = (SX.max(1) >= xa) & (SX.min(1) <= xb) & (SY.max(1) >= ya) & (SY.min(1) <= yb)
+        qs = g["id"]
+        return [qs[i][1] for i in np.flatnonzero(m).tolist() if qs[i][0]]
+
+    def _sel_set(self, rows):
+        self._selset = list(rows)
+        self._sel = self._selset[0] if len(self._selset) == 1 else None
+        self._sel_paint()
+
+    def _sel_paint(self):
+        """Highlight the selection and show its data in a card (top-right) + the line under the preview."""
+        cv = self.cv
+        cv.delete("hl")
+        cv.delete("selcard")
+        sel = self._selset
+        acc = self.app.theme.c["accent"]
+        rid = getattr(self, "_rid", {})
+        for r in sel:
+            for it in rid.get(id(r), ()):
+                try:
+                    cv.create_polygon(*cv.coords(it), outline=acc, fill="", width=3, tags=("hl", "g"))
+                except tk.TclError:
+                    pass
+        if not sel:
+            self.lbl.configure(text="Click = select · drag → window / ← crossing · Ctrl+click = add · double-click "
+                                    "= the whole number · middle drag = pan · Shift+middle drag = orbit · Esc = clear")
+            return
+        kinds = {}
+        for r in sel:
+            k_ = r.get("kind") or t3_kind(r["layer"])
+            kinds[k_] = kinds.get(k_, 0) + 1
+        area = sum(r.get("area", 0) for r in sel)
+        add = sum(r.get("add", 0) or 0 for r in sel)
+        ded = sum(r.get("ded", 0) or 0 for r in sel)
+        net = sum(r.get("net", 0) or 0 for r in sel)
+        nums = sorted({norm_number(r.get("number")) for r in sel if r.get("number")},
+                      key=lambda v: (0, int(v)) if str(v).isdigit() else (1, str(v)))
+        if len(sel) == 1:
+            r = sel[0]
+            same = sum(1 for x in self.rows if x["drawing"] == r["drawing"] and x.get("number") == r.get("number"))
+            lines = [("No.", "%s   (%d region%s with this number)" % (r.get("number") or "-", same,
+                                                                    "" if same == 1 else "s")),
+                     ("Type", r.get("kind") or t3_kind(r["layer"])), ("Layer", r["layer"]),
+                     ("Material", r.get("material") or "-"), ("Facade", r.get("facade") or "-"),
+                     ("Handle", r.get("handle") or "-"), ("Area", "%s m²" % fmt_num(r["area"], 3)),
+                     ("Rule", r.get("rule") or "-"),
+                     ("Net", "+ %s  − %s  =  %s m²" % (fmt_num(r.get("add", 0), 3), fmt_num(r.get("ded", 0), 3),
+                                                       fmt_num(r.get("net", 0), 3)))]
+            shares = r.get("shares") or []
+            if shares:
+                lines.append(("Split", "  ·  ".join("%s %s%%" % (w, ("%.1f" % (f * 100)).rstrip("0").rstrip("."))
+                                                     for w, f in shares)))
+            title = "Selected region"
+        else:
+            lay = {}
+            for r in sel:
+                lay[r["layer"]] = lay.get(r["layer"], 0) + 1
+            lines = [("Regions", "%d   (%s)" % (len(sel), "  ·  ".join("%s %d" % kv for kv in sorted(kinds.items())))),
+                     ("Numbers", (num_ranges([int(v) for v in nums if str(v).isdigit()]) or "-")[:70] +
+                      ("   (%d)" % len(nums) if nums else "")),
+                     ("Layers", ",  ".join("%s × %d" % kv for kv in sorted(lay.items(), key=lambda x: -x[1])[:4])
+                      + ("  …" if len(lay) > 4 else "")),
+                     ("Area", "%s m²" % fmt_num(area, 3)),
+                     ("Net", "+ %s  − %s  =  %s m²" % (fmt_num(add, 3), fmt_num(ded, 3), fmt_num(net, 3)))]
+            title = "Selection"
+        c = self.app.theme.c
+        f = self.app.theme.font(9)
+        fb = self.app.theme.font(9, "bold")
+        W = max(50, cv.winfo_width())
+        x1, y = W - 14, 12
+        tw = cv.create_text(0, 0, text=title + "   ·   Ctrl+C copies  ·  Esc clears", font=fb, anchor="nw",
+                            tags="selcard")
+        rows_ = []
+        for k_, v_ in lines:
+            a_ = cv.create_text(0, 0, text=k_, font=fb, anchor="nw", fill=c["muted"], tags="selcard")
+            b_ = cv.create_text(0, 0, text=str(v_), font=f, anchor="nw", fill=c["fg"], tags="selcard")
+            rows_.append((a_, b_))
+        kw = max([cv.bbox(a_)[2] - cv.bbox(a_)[0] for a_, _b in rows_] + [40]) + 12
+        vw = max([cv.bbox(b_)[2] - cv.bbox(b_)[0] for _a, b_ in rows_] + [cv.bbox(tw)[2] - cv.bbox(tw)[0] - kw])
+        x0 = x1 - kw - vw - 20
+        cv.coords(tw, x0 + 10, y + 8)
+        cv.itemconfigure(tw, fill=c["accent"])
+        yy = y + 30
+        for a_, b_ in rows_:
+            cv.coords(a_, x0 + 10, yy)
+            cv.coords(b_, x0 + 10 + kw, yy)
+            yy += cv.bbox(b_)[3] - cv.bbox(b_)[1] + 3
+        box = cv.create_rectangle(x0, y, x1, yy + 6, fill=c["card"], outline=c["accent"], width=1, tags="selcard")
+        cv.tag_lower(box, tw)
+        self.lbl.configure(text="%s  ·  %d region(s)  ·  %s m²  ·  net %s m²" % (
+            title, len(sel), fmt_num(area), fmt_num(net)))
+
+    def _sel_copy(self):
+        """Ctrl+C: the selected regions as tab-separated lines (paste into Excel)."""
+        sel = self._selset
+        if not sel:
+            return
+        hdr = ["Drawing", "No.", "Type", "Layer", "Material", "Facade", "Handle", "Area m2", "Add m2", "Ded m2",
+               "Net m2"]
+        out = ["\t".join(hdr)]
+        for r in sel:
+            out.append("\t".join(str(v) for v in (
+                r.get("drawing", ""), r.get("number", ""), r.get("kind") or t3_kind(r["layer"]), r["layer"],
+                r.get("material", ""), r.get("facade", ""), r.get("handle", ""), "%.4f" % r["area"],
+                "%.4f" % (r.get("add", 0) or 0), "%.4f" % (r.get("ded", 0) or 0), "%.4f" % (r.get("net", 0) or 0))))
+        try:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(out))
+            self.lbl.configure(text="%d region(s) copied - paste them into Excel" % len(sel))
+        except tk.TclError:
+            pass
 
 
 def t3_kind(layer):
@@ -9428,7 +10773,6 @@ class DrawingViewer(ttk.Frame):
 
     # ---------- layout ----------
     def _build(self):
-        c = self.app.theme.c
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         bar = ttk.Frame(self, style="Card.TFrame")
@@ -10317,10 +11661,19 @@ def welcome_names():
 
 
 class WelcomeSplash(tk.Toplevel):
-    """Animated welcome screen: blueprint grid, set squares, helmet, rebar and a facade being drawn."""
-    W, H = 980, 580
-    BG, GRID, GRID2 = "#0B0F17", "#121A27", "#1B2638"
-    INK, GOLD, CYAN, STEEL = "#FFFFFF", "#F59E0B", "#22D3EE", "#8B95A7"
+    """QS CORE welcome screen - 'blueprint intelligence / digital construction'.
+    Left: logo, greeting, tagline, description, OPEN WORKSPACE. Right: a building wireframe drawn line by line on
+    a blueprint grid, then its dimension lines and measurement points. Bottom: version, the real start-up status,
+    Show at startup. ~2.6 s signature animation (time based, skippable, off with reduced motion); nothing waits
+    for it - the main window builds behind it and the status line says what is really happening."""
+    BW, BH = 1080, 620                               # design size; scaled to the screen
+    BG, PANEL = "#0A101B", "#0E1625"
+    GRID, GRID2 = "#111B2B", "#17243A"
+    INK, MUTED, DIM = "#F3F6FA", "#8B97AA", "#5B6779"
+    GOLD, GOLD_HI, GOLD_LO = "#F59E0B", "#FBBF24", "#B45309"
+    CYAN, CYAN_LO, OK = "#22D3EE", "#1E7A8C", "#34D399"
+    GENERIC_USERS = {"", "engineer", "user", "users", "admin", "administrator", "root", "owner", "pc", "dell", "hp",
+                     "lenovo", "asus", "acer", "guest", "default", "windows"}
 
     def __init__(self, app, replay=False):
         super().__init__(app)
@@ -10329,6 +11682,9 @@ class WelcomeSplash(tk.Toplevel):
         self.overrideredirect(True)
         self.configure(bg=self.BG)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        k = max(0.62, min(1.2, sw * 0.80 / self.BW, sh * 0.80 / self.BH))
+        self.k = k
+        self.W, self.H = int(self.BW * k), int(self.BH * k)
         self.geometry("%dx%d+%d+%d" % (self.W, self.H, max(0, (sw - self.W) // 2), max(0, (sh - self.H) // 2)))
         try:
             self.attributes("-topmost", True)
@@ -10336,243 +11692,412 @@ class WelcomeSplash(tk.Toplevel):
         except tk.TclError:
             pass
         self.alpha = 0.0
-        self.t = 0
+        self.t0 = time.perf_counter()
+        self.anim_t, self._last = 0.0, None   # animation clock: frame steps capped at 50 ms, so a busy
+        self.skip = False                     # start-up (main window building) pauses the intro, never jumps it
         self.ready_at = None
         self.want_close = False
         self.closing = False
         self.done_cb = None
-        self.user, self.pc = welcome_names()
-        f = app.theme.c.get("font", "Segoe UI")
-        self.font = f
-        cv = tk.Canvas(self, width=self.W, height=self.H, bg=self.BG, highlightthickness=0, bd=0)
+        self.hover_btn = self.pressed = False
+        self.focus_btn = False
+        self.next_scan = None
+        self._job = None
+        try:
+            self.motion = bool(app.v_anim.get()) and not os_reduced_motion()
+        except Exception:
+            self.motion = not os_reduced_motion()
+        self.font = app.theme.c.get("font", "Segoe UI")
+        self.mono = "Consolas"
+        user, _pc = welcome_names()
+        self.greeting = ("Welcome back, %s" % user) if user.strip().lower() not in self.GENERIC_USERS \
+            else "Welcome to %s" % APP_NAME
+        cv = tk.Canvas(self, width=self.W, height=self.H, bg=self.BG, highlightthickness=0, bd=0, takefocus=1)
         cv.pack(fill="both", expand=True)
         self.cv = cv
-        self._grid()
-        self._facade_setup()
-        self._squares_setup()
-        self._rebar_setup()
-        self._helmet_setup()
-        # texts
-        tx = 64
-        self.wave = cv.create_text(tx, 150, text="👋", anchor="w", font=("Segoe UI Emoji", 34), fill=self.GOLD)
-        self.hello_full = "Welcome, %s" % self.user
-        self.hello = cv.create_text(tx + 66, 152, text="", anchor="w", font=(f, 30, "bold"), fill=self.INK)
-        self.to_shadow = cv.create_text(tx + 3, 223, text="", anchor="w", font=(f, 40, "bold"), fill="#05070B")
-        self.to_txt = cv.create_text(tx, 220, text="", anchor="w", font=(f, 40, "bold"), fill=self.GOLD)
-        self.tag = cv.create_text(tx + 2, 272, text="", anchor="w", font=(f, 12), fill=self.CYAN)
-        self.dev = cv.create_text(tx + 2, 300, text="", anchor="w", font=(f, 10), fill=self.STEEL)
-        self.tag_full = "%s   ·   %s" % (APP_TAGLINE, APP_PILLARS)
-        self.dev_full = ("💻  %s   ·   %s" % (self.pc, datetime.datetime.now().strftime("%A, %d %B %Y"))
-                         if self.pc else datetime.datetime.now().strftime("%A, %d %B %Y"))
-        # progress + status
-        self.bar_bg = cv.create_rectangle(64, self.H - 70, 520, self.H - 64, fill="#1B2638", outline="")
-        self.bar = cv.create_rectangle(64, self.H - 70, 64, self.H - 64, fill=self.GOLD, outline="")
-        self.status = cv.create_text(64, self.H - 50, text="Loading…", anchor="w", font=(f, 9), fill=self.STEEL)
-        cv.create_text(self.W - 18, self.H - 14, text=SIGNATURE, anchor="se", font=(f, 10, "bold"), fill=self.GOLD)
-        draw_logo(cv, self.W - 150, 22, 30, self.GOLD)
-        cv.create_text(self.W - 112, 34, text=APP_NAME, anchor="w", font=(f, 15, "bold"), fill=self.INK)
-        # enter button (shown when ready)
-        self.btn = cv.create_rectangle(0, 0, 0, 0, fill=self.GOLD, outline="", tags="enter", state="hidden")
-        self.btn_t = cv.create_text(0, 0, text="ENTER   ›", font=(f, 12, "bold"), fill="#111111", tags="enter",
-                                    state="hidden")
-        cv.tag_bind("enter", "<Button-1>", lambda e: self.close())
-        cv.tag_bind("enter", "<Enter>", lambda e: (cv.configure(cursor="hand2"), cv.itemconfigure(self.btn,
-                                                                                                    fill="#FBBF24")))
-        cv.tag_bind("enter", "<Leave>", lambda e: (cv.configure(cursor=""), cv.itemconfigure(self.btn,
-                                                                                               fill=self.GOLD)))
-        self.v_show = tk.BooleanVar(value=bool(app.cfg.get("show_welcome", True)))
-        cb = tk.Checkbutton(self, text="Show at startup", variable=self.v_show, bg=self.BG, fg=self.STEEL,
-                            selectcolor=self.BG, activebackground=self.BG, activeforeground=self.INK,
-                            font=(f, 9), bd=0, highlightthickness=0, command=self._save_pref)
-        cv.create_window(64, self.H - 22, window=cb, anchor="w")
-        for seq in ("<Return>", "<Escape>", "<space>"):
-            self.bind(seq, lambda e: self.close())
+        self.fades = []                   # (t_start, dur, dy, [(item, {opt: colour})], moved)
+        self._build()
+        cv.bind("<Button-1>", self._click_bg)
+        cv.tag_bind("btn", "<Enter>", lambda e: self._btn_state(hover=True))
+        cv.tag_bind("btn", "<Leave>", lambda e: self._btn_state(hover=False, pressed=False))
+        cv.tag_bind("btn", "<ButtonPress-1>", lambda e: (self._btn_state(pressed=True), "break")[1])
+        cv.tag_bind("btn", "<ButtonRelease-1>", self._btn_release)
+        cv.tag_bind("chk", "<Button-1>", lambda e: (self._toggle_show(), "break")[1])
+        cv.tag_bind("chk", "<Enter>", lambda e: cv.configure(cursor="hand2"))
+        cv.tag_bind("chk", "<Leave>", lambda e: cv.configure(cursor=""))
+        self.moved_at = 0.0               # the user is reading / moving the mouse here: no auto-open yet
+        cv.bind("<Motion>", lambda e: setattr(self, "moved_at", time.time()), add="+")
+        self.bind("<Return>", lambda e: self.close())
+        self.bind("<KP_Enter>", lambda e: self.close())
+        self.bind("<space>", lambda e: self._skip_or_open())
+        self.bind("<Escape>", lambda e: self._skip_or_open())
+        self.bind("<Tab>", lambda e: (self._btn_state(focus=not self.focus_btn), "break")[1])
         self.focus_force()
-        self._frame()
+        cv.focus_set()
+        if not self.motion:
+            self.skip = True
+        self._tick()
 
-    # ---------- scene pieces ----------
-    def _grid(self):
-        cv, s = self.cv, 24
-        for x in range(-s * 5, self.W + s * 5, s):
-            cv.create_line(x, -s * 5, x, self.H + s * 5, fill=self.GRID2 if x % (s * 5) == 0 else self.GRID,
-                           tags="grid")
-        for y in range(-s * 5, self.H + s * 5, s):
-            cv.create_line(-s * 5, y, self.W + s * 5, y, fill=self.GRID2 if y % (s * 5) == 0 else self.GRID,
-                           tags="grid")
-        self.grid_off = 0.0
+    # ------------------------------------------------------------------ layout
+    def S(self, v):
+        return v * self.k
 
-    def _facade_setup(self):
-        """A facade elevation drawn stroke by stroke (right side)."""
-        x0, y0, w, fh, n = 690, 470, 250, 62, 5
-        segs = [(x0 - 20, y0, x0 + w + 20, y0)]                                         # ground
-        for k in range(n + 1):
-            segs.append((x0, y0 - k * fh, x0 + w, y0 - k * fh))                         # floors
-        for cx in (x0, x0 + w / 3, x0 + 2 * w / 3, x0 + w):
-            segs.append((cx, y0, cx, y0 - n * fh))                                      # columns
-        top = y0 - n * fh
-        segs += [(x0, top, x0 + w / 2, top - 70), (x0 + w / 2, top - 70, x0 + w, top)]  # roof truss
-        for k in range(1, 6):
-            xx = x0 + k * w / 6
-            yy = top - 70 * (1 - abs(xx - (x0 + w / 2)) / (w / 2))
-            segs.append((xx, top, xx, yy))
-        for f_ in range(n):
-            for b in range(3):
-                wx = x0 + b * w / 3 + 14
-                wy = y0 - f_ * fh - 16
-                segs += [(wx, wy, wx + 55, wy), (wx + 55, wy, wx + 55, wy - 30), (wx + 55, wy - 30, wx, wy - 30),
-                         (wx, wy - 30, wx, wy)]
-        self.fac = segs
-        self.fac_items = []
-        self.dim = (x0, y0 + 26, x0 + w, y0 + 26)
+    def F(self, size, weight="normal", fam=None):
+        return (fam or self.font, max(7, int(round(size * self.k))), weight)
 
-    def _squares_setup(self):
-        self.sq = []
-        for (cx, cy, size, ang, kind, col) in ((560, 64, 46, 0, 30, self.CYAN), (600, 360, 50, 40, 45, self.GOLD)):
-            if kind == 30:
-                pts = [(0, 0), (size * 1.73, 0), (0, size)]
-            else:
-                pts = [(0, 0), (size * 1.3, 0), (0, size * 1.3)]
-            g = (sum(p[0] for p in pts) / 3, sum(p[1] for p in pts) / 3)
-            outer = [(p[0] - g[0], p[1] - g[1]) for p in pts]
-            inner = [(p[0] * 0.45, p[1] * 0.45) for p in outer]
-            i1 = self.cv.create_polygon(0, 0, 0, 0, 0, 0, outline=col, fill="", width=2)
-            i2 = self.cv.create_polygon(0, 0, 0, 0, 0, 0, outline=col, fill="", width=1)
-            self.sq.append([cx, cy, ang, outer, inner, i1, i2, 0.6 if kind == 30 else -0.9])
+    def _fade(self, t, dur, items, dy=0.0):
+        """Items fade in from the background (and rise dy px) over [t, t + dur]."""
+        rec = []
+        for it in items:
+            opts = {}
+            for o in ("fill", "outline"):
+                try:
+                    v = self.cv.itemcget(it, o)
+                except tk.TclError:
+                    continue
+                if v and v.startswith("#") and len(v) == 7:
+                    opts[o] = v
+            rec.append((it, opts))
+            if opts:
+                self.cv.itemconfigure(it, **{o: self.BG for o in opts})
+            if dy:
+                self.cv.move(it, 0, self.S(dy))
+        self.fades.append([t, dur, self.S(dy), rec, 0.0])
 
-    def _rebar_setup(self):
+    def _new(self, fn, *a, **kw):
+        """create_* and return the item ids created by fn (works for helpers that create several)."""
         cv = self.cv
-        self.bars = []
-        for k, y in enumerate((392, 412, 432)):
-            items = [cv.create_line(0, y, 300, y, fill=self.STEEL, width=7, capstyle="round")]
-            for x in range(8, 300, 14):
-                items.append(cv.create_line(x, y - 4, x + 6, y + 4, fill="#C4CDD5", width=2))
-            for it in items:
-                cv.move(it, -420 - k * 90, 0)
-            self.bars.append([items, -420 - k * 90])
-        self.stirrups = []
-        for k in range(5):
-            x = 40 + k * 56
-            it = cv.create_rectangle(x, 380, x + 18, 444, outline="#7E8A96", width=3, state="hidden")
-            self.stirrups.append(it)
+        n0 = int(cv.create_line(0, 0, 0, 0))
+        cv.delete(n0)
+        fn(*a, **kw)
+        return [i for i in cv.find_all() if i > n0]
 
-    def _helmet_setup(self):
+    def _build(self):
+        cv, S, W, H = self.cv, self.S, self.W, self.H
+        # ---- blueprint grid (right two thirds, fading towards the copy on the left)
+        g = S(24)
+        grid = []
+        x_l = S(400)
+        x = x_l
+        k = 0
+        while x < W:
+            a = min(1.0, (x - x_l) / S(220))
+            col = blend(self.BG, self.GRID2 if k % 5 == 0 else self.GRID, a)
+            grid.append(cv.create_line(x, 0, x, H - S(56), fill=col))
+            x += g
+            k += 1
+        y, k = 0, 0
+        while y < H - S(56):
+            for seg in range(6):                          # horizontal lines fade in along x
+                xa = x_l + seg * S(220) / 6
+                xb = xa + S(220) / 6 if seg < 5 else W
+                a = min(1.0, (seg + 1) / 6)
+                col = blend(self.BG, self.GRID2 if k % 5 == 0 else self.GRID, a)
+                grid.append(cv.create_line(xa, y, xb, y, fill=col))
+            y += g
+            k += 1
+        self._fade(0.0, 0.45, grid)
+        # ---- building wireframe (isometric): podium + tower, hidden edges dashed
+        self._building()
+        # ---- left copy
+        x0 = S(64)
+        logo = self._new(draw_logo, cv, x0, S(84), S(46), self.GOLD)
+        logo += [cv.create_text(x0 + S(60), S(100), text=APP_NAME, anchor="w", fill=self.INK,
+                                font=self.F(26, "bold")),
+                 cv.create_text(x0 + S(62), S(126), text=APP_TAGLINE, anchor="w", fill=self.MUTED,
+                                font=self.F(8, "bold"))]
+        self._fade(1.55, 0.40, logo, dy=6)
+        hello = [cv.create_text(x0, S(214), text=self.greeting, anchor="w", fill=self.INK,
+                                font=self.F(23, "bold"))]
+        tag = [cv.create_text(x0, S(262), text=APP_MOTTO, anchor="w", fill=self.GOLD, font=self.F(16, "bold"))]
+        sup = [cv.create_text(x0, S(292), text="Takeoff  •  BOQ  •  Automation  •  AI", anchor="w",
+                              fill=blend(self.MUTED, self.CYAN, .35), font=self.F(11))]
+        desc = [cv.create_text(x0, S(326), anchor="nw", fill=self.MUTED, font=self.F(10), width=S(390),
+                               text="AI-powered quantity surveying and automation - CAD and PDF take-offs, facade "
+                                    "and 2D quantities, CAD tools and Navisworks add-ins, straight to Excel.")]
+        self._fade(1.75, 0.40, hello, dy=8)
+        self._fade(1.85, 0.40, tag, dy=8)
+        self._fade(1.93, 0.40, sup, dy=8)
+        self._fade(2.00, 0.40, desc, dy=8)
+        # ---- OPEN WORKSPACE button (canvas-drawn: hover / pressed / focus states)
+        bx, by, bw, bh = x0, S(420), S(250), S(50)
+        self.btn_geo = (bx, by, bw, bh)
+        self.btn_ring = cv.create_rectangle(bx - S(5), by - S(5), bx + bw + S(5), by + bh + S(5), outline=self.BG,
+                                            dash=(4, 3), width=max(1, int(S(1.5))), tags="btn")
+        self.btn_bg = round_rect(cv, bx, by, bx + bw, by + bh, S(6), fill=self.GOLD, outline=self.GOLD,
+                                 width=max(1, int(S(1.5))), tags="btn")
+        self.btn_txt = cv.create_text(bx + bw / 2, by + bh / 2, text="OPEN WORKSPACE   →", fill="#111418",
+                                      font=self.F(11.5, "bold"), tags="btn")
+        self.btn_hint = cv.create_text(bx + bw + S(18), by + bh / 2, anchor="w", fill=self.DIM, font=self.F(9),
+                                       text="Enter")
+        self._fade(2.15, 0.40, [self.btn_bg, self.btn_txt, self.btn_hint], dy=6)
+        # ---- bottom bar: version · real status · show at startup · signature
+        yb = H - S(28)
+        bar = [cv.create_line(0, H - S(56), W, H - S(56), fill=blend(self.BG, self.MUTED, .16)),
+               cv.create_text(x0, yb, text="%s  v%s" % (APP_NAME, APP_VERSION), anchor="w", fill=self.DIM,
+                              font=self.F(9, "bold"))]
+        sx = x0 + S(130)
+        self.st_dot = cv.create_oval(sx, yb - S(4), sx + S(8), yb + S(4), fill=self.GOLD, outline="")
+        self.st_txt = cv.create_text(sx + S(16), yb, text="Starting…", anchor="w", fill=self.MUTED, font=self.F(9))
+        cx = W - S(250)
+        self.chk_box = cv.create_rectangle(cx, yb - S(6), cx + S(12), yb + S(6), outline=self.MUTED,
+                                           width=max(1, int(S(1.2))), fill=self.BG, tags="chk")
+        self.chk_mark = cv.create_line(cx + S(2.5), yb, cx + S(5.2), yb + S(3), cx + S(9.5), yb - S(3.5),
+                                       fill=self.GOLD, width=max(1, int(S(2))), tags="chk")
+        bar += [cv.create_text(cx + S(20), yb, text="Show at startup", anchor="w", fill=self.MUTED,
+                               font=self.F(9), tags="chk"),
+                cv.create_text(W - S(22), yb, text=SIGNATURE, anchor="e", fill=self.GOLD, font=self.F(10, "bold"))]
+        bar += [cv.create_rectangle(0, 0, W - 1, H - 1, outline=blend(self.BG, self.MUTED, .22))]
+        self.v_show = tk.BooleanVar(value=bool(self.app.cfg.get("show_welcome", True)))
+        self._paint_chk()
+        self._fade(0.0, 0.35, bar + [self.st_txt, self.chk_box])    # the status dot keeps its live colour
+
+    def _building(self):
+        """Podium + tower in isometric, lines listed in drawing order; dimension lines + level marks."""
+        cv, S = self.cv, self.S
+        u = S(24.5)
+        ox, oy = S(790), S(462)
+        c30 = math.cos(math.radians(30))
+
+        def P(x, y, z):
+            return ox + (x - y) * c30 * u, oy + (x + y) * 0.5 * u - z * u - S(150)
+
+        lines = []                      # (p1, p2, kind)  kind: edge / face / hidden / fine
+
+        def box(x0, y0, z0, x1, y1, z1, floors=0, bays_x=0, bays_y=0):
+            # hidden (back) edges first, dashed
+            lines.append((P(x0, y0, z0), P(x1, y0, z0), "hidden"))
+            lines.append((P(x0, y0, z0), P(x0, y1, z0), "hidden"))
+            lines.append((P(x0, y0, z0), P(x0, y0, z1), "hidden"))
+            # base + visible verticals
+            lines.append((P(x1, y0, z0), P(x1, y1, z0), "edge"))
+            lines.append((P(x0, y1, z0), P(x1, y1, z0), "edge"))
+            for (x, y) in ((x1, y1), (x1, y0), (x0, y1)):
+                lines.append((P(x, y, z0), P(x, y, z1), "edge"))
+            # floor lines on the two visible faces (x = x1, y = y1)
+            for f in range(1, floors):
+                z = z0 + (z1 - z0) * f / floors
+                lines.append((P(x1, y0, z), P(x1, y1, z), "face"))
+                lines.append((P(x0, y1, z), P(x1, y1, z), "face"))
+            for b in range(1, bays_x):          # mullions
+                x = x0 + (x1 - x0) * b / bays_x
+                lines.append((P(x, y1, z0), P(x, y1, z1), "fine"))
+            for b in range(1, bays_y):
+                y = y0 + (y1 - y0) * b / bays_y
+                lines.append((P(x1, y, z0), P(x1, y, z1), "fine"))
+            # roof outline
+            for a_, b_ in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+                lines.append((P(a_[0], a_[1], z1), P(b_[0], b_[1], z1), "edge"))
+
+        box(0, 0, 0, 9, 6, 1.6, floors=2, bays_x=9, bays_y=6)                 # podium
+        box(2, 1.2, 1.6, 7, 4.6, 10.6, floors=9, bays_x=5, bays_y=4)         # tower
+        box(3.6, 2.2, 10.6, 5.4, 3.6, 11.4)                                  # roof plant
+        sty = {"edge": (self.CYAN, 1.6, None), "face": (blend(self.BG, self.CYAN, .62), 1.0, None),
+               "fine": (blend(self.BG, self.CYAN, .34), 1.0, None), "hidden": (blend(self.BG, self.CYAN, .36), 1.0,
+                                                                                (3, 3))}
+        self.lines = []
+        n = len(lines)
+        for i, (a, b, kind) in enumerate(lines):
+            col, w, dash = sty[kind]
+            it = cv.create_line(a[0], a[1], a[0], a[1], fill=col, width=max(1, w * self.k),
+                                dash=dash or "", capstyle="round")
+            t_ = 0.25 + 1.25 * i / max(1, n - 1) * 0.86
+            self.lines.append((it, a, b, t_, 0.20))
+        # ground hairline + dimension lines and level marks (no quantities - just the drawing language)
+        dim = blend(self.BG, self.GOLD, .85)
+        items = []
+        a, b = P(0, 6, 0), P(9, 6, 0)                   # along the front-left base
+        off = S(18)
+        items += [cv.create_line(a[0] - off * .5, a[1] + off, b[0] - off * .5, b[1] + off, fill=dim, arrow="both",
+                                 arrowshape=(S(6), S(7), S(2))),
+                  cv.create_line(a[0], a[1], a[0] - off * .6, a[1] + off * 1.2, fill=dim),
+                  cv.create_line(b[0], b[1], b[0] - off * .6, b[1] + off * 1.2, fill=dim),
+                  cv.create_text((a[0] + b[0]) / 2 - off * .9, (a[1] + b[1]) / 2 + off * 1.5, text="W",
+                                 fill=dim, font=self.F(9, "bold", self.mono))]
+        a, b = P(9, 0, 0), P(9, 6, 0)                   # along the front-right base
+        items += [cv.create_line(a[0] + off * .5, a[1] + off, b[0] + off * .5, b[1] + off, fill=dim, arrow="both",
+                                 arrowshape=(S(6), S(7), S(2))),
+                  cv.create_line(a[0], a[1], a[0] + off * .6, a[1] + off * 1.2, fill=dim),
+                  cv.create_text((a[0] + b[0]) / 2 + off * 1.1, (a[1] + b[1]) / 2 + off * 1.5, text="D",
+                                 fill=dim, font=self.F(9, "bold", self.mono))]
+        a, b = P(7, 1.2, 1.6), P(7, 1.2, 10.6)          # tower height, right of the tower
+        hx = a[0] + S(26)
+        items += [cv.create_line(hx, a[1], hx, b[1], fill=dim, arrow="both", arrowshape=(S(6), S(7), S(2))),
+                  cv.create_line(a[0] + S(4), a[1], hx + S(6), a[1], fill=dim),
+                  cv.create_line(b[0] + S(4), b[1], hx + S(6), b[1], fill=dim),
+                  cv.create_text(hx + S(10), (a[1] + b[1]) / 2, text="H", anchor="w", fill=dim,
+                                 font=self.F(9, "bold", self.mono))]
+        lev = blend(self.BG, self.CYAN, .75)            # level markers on the tower's left
+        for f in range(0, 10, 3):
+            z = 1.6 + f
+            px_, py_ = P(2, 4.6, z)
+            lx = px_ - S(34)
+            items += [cv.create_line(lx, py_, px_ - S(4), py_, fill=lev, dash=(2, 2)),
+                      cv.create_polygon(lx - S(5), py_ - S(6), lx + S(5), py_ - S(6), lx, py_, fill="", outline=lev),
+                      cv.create_text(lx - S(8), py_ - S(3), text="L%02d" % (f + 1), anchor="e", fill=lev,
+                                     font=self.F(8, "normal", self.mono))]
+        # measurement points: a snapped corner (amber) and a picked point (cyan)
+        for (x, y, z), col in (((7, 4.6, 10.6), self.GOLD), ((9, 6, 1.6), self.CYAN)):
+            px_, py_ = P(x, y, z)
+            r = S(4.5)
+            items += [cv.create_rectangle(px_ - r, py_ - r, px_ + r, py_ + r, outline=col, width=max(1, S(1.3))),
+                      cv.create_line(px_ - r * 2.4, py_, px_ - r * 1.3, py_, fill=col),
+                      cv.create_line(px_ + r * 1.3, py_, px_ + r * 2.4, py_, fill=col),
+                      cv.create_line(px_, py_ - r * 2.4, px_, py_ - r * 1.3, fill=col),
+                      cv.create_line(px_, py_ + r * 1.3, px_, py_ + r * 2.4, fill=col)]
+        self._fade(1.45, 0.50, items)
+        lo, hi = P(0, 6, 0), P(9, 0, 0)
+        self.scan_box = (P(0, 6, 0)[0] - S(10), P(5, 3, 11.4)[1] - S(14), P(9, 0, 0)[0] + S(10), lo[1] + S(10))
+        self.scan = [cv.create_line(0, 0, 0, 0, fill=c, width=w, state="hidden")
+                     for c, w in ((blend(self.BG, self.CYAN, .10), max(1, S(5))),
+                                  (blend(self.BG, self.CYAN, .55), max(1, S(1.5))))]
+        _ = hi
+
+    # ------------------------------------------------------------------ states
+    def _btn_state(self, hover=None, pressed=None, focus=None):
+        if hover is not None:
+            self.hover_btn = hover
+            self.cv.configure(cursor="hand2" if hover else "")
+        if pressed is not None:
+            self.pressed = pressed
+        if focus is not None:
+            self.focus_btn = focus
+        self._paint_btn()
+
+    def _paint_btn(self):
+        if self._elapsed() < 2.55 and not self.skip:
+            return                                   # the reveal paints it
         cv = self.cv
-        x, y = 380, 380
-        it = [cv.create_arc(x, y, x + 120, y + 110, start=0, extent=180, fill=self.GOLD, outline="#C99600",
-                            width=2, style="pieslice"),
-              cv.create_rectangle(x - 16, y + 52, x + 136, y + 64, fill="#E0A800", outline="#C99600"),
-              cv.create_line(x + 60, y + 2, x + 60, y + 54, fill="#FFE07A", width=8),
-              cv.create_arc(x + 18, y + 16, x + 102, y + 96, start=40, extent=100, outline="#FFE07A", width=3,
-                            style="arc")]
-        self.helmet = it
-        self.helmet_y = 0.0
+        fill = self.GOLD_LO if self.pressed else (self.GOLD_HI if self.hover_btn else self.GOLD)
+        edge = self.CYAN if (self.hover_btn or self.focus_btn) else fill
+        cv.itemconfigure(self.btn_bg, fill=fill, outline=edge)
+        cv.itemconfigure(self.btn_txt, fill="#111418")
+        cv.itemconfigure(self.btn_ring, outline=self.CYAN if self.focus_btn else self.BG)
+        bx, by, bw, bh = self.btn_geo
+        dy = self.S(1) if self.pressed else 0
+        cv.coords(self.btn_txt, bx + bw / 2, by + bh / 2 + dy)
 
-    # ---------- animation ----------
-    def _rot(self, sq):
-        cx, cy, ang, outer, inner, i1, i2, _sp = sq
-        a = math.radians(ang)
-        ca, sa = math.cos(a), math.sin(a)
-        for pts, item in ((outer, i1), (inner, i2)):
-            flat = []
-            for px, py in pts:
-                flat += [cx + px * ca - py * sa, cy + px * sa + py * ca]
-            self.cv.coords(item, *flat)
+    def _btn_release(self, e):
+        was = self.pressed
+        self._btn_state(pressed=False)
+        if was:
+            self.close()
+        return "break"
 
-    def _frame(self):
-        if not self.winfo_exists():
+    def _paint_chk(self):
+        on = bool(self.v_show.get())
+        self.cv.itemconfigure(self.chk_mark, state="normal" if on else "hidden")
+        self.cv.itemconfigure(self.chk_box, outline=self.GOLD if on else self.MUTED)
+
+    def _toggle_show(self):
+        self.v_show.set(not self.v_show.get())
+        self._paint_chk()
+        self._save_pref()
+
+    def _click_bg(self, e):
+        if self._elapsed() < 2.6 and not self.skip:
+            self.skip = True                         # a click finishes the intro at once
+
+    def _skip_or_open(self):
+        if self._elapsed() < 2.6 and not self.skip:
+            self.skip = True
+        else:
+            self.close()
+
+    def _elapsed(self):
+        return self.anim_t
+
+    # ------------------------------------------------------------------ animation
+    def _tick(self):
+        self._job = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
             return
-        cv, t = self.cv, self.t
-        self.t += 1
-        # fade in / out
+        cv = self.cv
+        now = time.perf_counter()
+        if self._last is not None:
+            self.anim_t += min(0.05, now - self._last)
+        self._last = now
+        T = 99.0 if self.skip else self._elapsed()
+        # window fade in / out
         if self.closing:
-            self.alpha -= 0.12
+            self.alpha -= 0.16
             if self.alpha <= 0:
                 return self._finish()
         elif self.alpha < 1.0:
-            self.alpha = min(1.0, self.alpha + 0.08)
+            self.alpha = 1.0 if self.skip else min(1.0, self.alpha + 0.12)
         try:
             self.attributes("-alpha", max(0.0, self.alpha))
         except tk.TclError:
             pass
-        # scrolling blueprint grid
-        cv.move("grid", 0.6, 0.35)
-        self.grid_off += 0.6
-        if self.grid_off >= 120:
-            cv.move("grid", -120, -70)
-            self.grid_off = 0.0
-        # facade drawn stroke by stroke
-        k = len(self.fac_items)
-        if k < len(self.fac) and t > 6:
-            for _ in range(2):
-                if len(self.fac_items) < len(self.fac):
-                    x1, y1, x2, y2 = self.fac[len(self.fac_items)]
-                    col = self.CYAN if len(self.fac_items) < 12 else "#7FD3F7"
-                    self.fac_items.append(cv.create_line(x1, y1, x2, y2, fill=col, width=2 if len(self.fac_items) < 12
-                                                         else 1))
-            if len(self.fac_items) == len(self.fac):
-                x1, y, x2, _y = self.dim
-                cv.create_line(x1, y, x2, y, fill=self.GOLD, arrow="both")
-                cv.create_line(x1, y - 8, x1, y + 8, fill=self.GOLD)
-                cv.create_line(x2, y - 8, x2, y + 8, fill=self.GOLD)
-                cv.create_text((x1 + x2) / 2, y + 12, text="12.50 m   ·   Area 196.40 m²", fill=self.GOLD,
-                               font=(self.font, 9, "bold"))
-        # set squares rotate
-        for sq in self.sq:
-            sq[2] += sq[7]
-            self._rot(sq)
-        # rebar slides in, then stirrups appear
-        for k_, b in enumerate(self.bars):
-            items, off = b
-            if off < 40 + k_ * 0:
-                step = max(1.5, (40 - off) * 0.08)
-                for it in items:
-                    cv.move(it, step, 0)
-                b[1] += step
-            elif t % 6 == 0:
-                for i_, st in enumerate(self.stirrups):
-                    if cv.itemcget(st, "state") == "hidden":
-                        cv.itemconfigure(st, state="normal")
-                        break
-        # helmet bob
-        dy = math.sin(t / 9.0) * 0.9
-        for it in self.helmet:
-            cv.move(it, 0, dy)
-        # waving hand
-        try:
-            cv.itemconfigure(self.wave, angle=18 * math.sin(t / 3.2) if t < 90 or (t // 30) % 4 == 0 else 0)
-        except tk.TclError:
-            pass
-        # typed greeting
-        n = min(len(self.hello_full), max(0, (t - 4) // 2))
-        cv.itemconfigure(self.hello, text=self.hello_full[:n])
-        if t > 4 + 2 * len(self.hello_full):
-            to = "to %s" % APP_NAME
-            k2 = min(len(to), (t - 4 - 2 * len(self.hello_full)) // 2)
-            cv.itemconfigure(self.to_txt, text=to[:k2])
-            cv.itemconfigure(self.to_shadow, text=to[:k2])
-            if k2 == len(to):
-                glow = 0.5 + 0.5 * math.sin(t / 6.0)
-                cv.itemconfigure(self.to_txt, fill=blend("#D97706", "#FCD34D", glow))
-                cv.itemconfigure(self.tag, text=self.tag_full)
-                cv.itemconfigure(self.dev, text=self.dev_full)
-        # progress bar (fills while the app builds, then completes)
-        target = 1.0 if self.ready_at else min(0.85, t / 60.0)
-        x1, y1, x2, y2 = cv.coords(self.bar)
-        bx = x1 + (520 - x1) * target
-        cv.coords(self.bar, x1, y1, x2 + (bx - x2) * 0.25, y2)
+        busy = False
+        # building lines draw themselves
+        for it, a, b, t_, d in self.lines:
+            f = (T - t_) / d
+            if f <= 0:
+                busy = True
+                continue
+            e = ease_out(min(1.0, f))
+            cv.coords(it, a[0], a[1], a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e)
+            busy = busy or f < 1
+        # fades (+ small rise)
+        for fd in self.fades:
+            t_, d, dy, rec, done = fd
+            if done >= 1.0:
+                continue
+            f = max(0.0, min(1.0, (T - t_) / d))
+            if f <= 0:
+                busy = True
+                continue
+            e = ease_out(f)
+            for it, opts in rec:
+                if opts:
+                    cv.itemconfigure(it, **{o: blend(self.BG, v, e) for o, v in opts.items()})
+                if dy:
+                    cv.move(it, 0, -dy * (e - fd[4]))
+            fd[4] = e
+            busy = busy or f < 1
+        if not busy and self.fades and self.fades[-1][4] >= 1.0 and not getattr(self, "_btn_live", False):
+            self._btn_live = True
+            self._paint_btn()
+        # one quiet scan pass after the build, then every 9 s (none with reduced motion)
+        if self.motion and not self.closing:
+            if self.next_scan is None and T >= 2.5:
+                self.next_scan = self._elapsed()
+            if self.next_scan is not None:
+                ts = self._elapsed() - self.next_scan
+                x0, y0, x1, y1 = self.scan_box
+                if 0 <= ts <= 1.1:
+                    x = x0 + (x1 - x0) * ease_out(ts / 1.1)
+                    for it in self.scan:
+                        cv.coords(it, x, y0, x, y1)
+                        cv.itemconfigure(it, state="normal")
+                    busy = True
+                elif ts > 1.1:
+                    for it in self.scan:
+                        cv.itemconfigure(it, state="hidden")
+                    if ts > 9.0:
+                        self.next_scan = self._elapsed()
+        # ready -> status + auto-open (no artificial wait: the intro is only shown while the app builds,
+        # plus a few seconds to read it; pointer over the screen = the user is reading, stay)
         if self.ready_at and not self.closing:
-            cv.itemconfigure(self.status, text="Ready  ·  press Enter")
-            bx0, by0 = 545, self.H - 88
-            cv.coords(self.btn, bx0, by0, bx0 + 150, by0 + 40)
-            cv.coords(self.btn_t, bx0 + 75, by0 + 20)
-            cv.itemconfigure("enter", state="normal")
-            if self.want_close or time.time() - self.ready_at > (6.0 if self.replay else 4.0):
+            idle = time.time() - max(self.ready_at, self.moved_at)
+            if self.want_close or (T >= 2.6 and idle > (8.0 if self.replay else 5.0)):
                 self.closing = True
-        self.after(33, self._frame)
+        elif self.want_close and not self.closing and self.ready_at:
+            self.closing = True
+        if not self.ready_at:
+            pulse = 0.5 + 0.5 * math.sin(self._elapsed() * 5)
+            cv.itemconfigure(self.st_dot, fill=blend(self.GOLD_LO, self.GOLD_HI, pulse))
+        self._job = self.after(16 if (busy or self.closing or self.alpha < 1) else 90, self._tick)
 
+    # ------------------------------------------------------------------ API used by App
     def step(self, text):
+        """Real start-up stage from the app (no fake percentages)."""
         try:
-            self.cv.itemconfigure(self.status, text=text)
+            self.cv.itemconfigure(self.st_txt, text=text)
             self.update()
         except tk.TclError:
             pass
@@ -10580,6 +12105,22 @@ class WelcomeSplash(tk.Toplevel):
     def ready(self, done_cb):
         self.done_cb = done_cb
         self.ready_at = time.time()
+        txt, col = "Workspace ready", self.OK
+        try:
+            s = self.app._settings()
+            eng = s.get("engine") or ""
+            if s.get("exe") and os.path.isfile(s["exe"]):
+                txt += "   ·   DWG engine: %s" % eng
+            else:
+                txt += "   ·   DWG engine not set up yet (Settings)"
+                col = self.GOLD
+        except Exception:
+            pass
+        try:
+            self.cv.itemconfigure(self.st_txt, text=txt)
+            self.cv.itemconfigure(self.st_dot, fill=col)
+        except tk.TclError:
+            pass
 
     def _save_pref(self):
         self.app.cfg["show_welcome"] = bool(self.v_show.get())
@@ -10590,6 +12131,9 @@ class WelcomeSplash(tk.Toplevel):
 
     def close(self):
         self.want_close = True             # closes as soon as the main window is ready
+        self.skip = True
+        if self.ready_at and not self.closing:
+            self.closing = True
 
     def _finish(self):
         cb = self.done_cb
@@ -10798,6 +12342,280 @@ class BgMusic:
         self.path = None
 
 
+# =============================================================================
+#  Navisworks Tools - add-ins shipped with QS CORE (navisworks_addins/<Name>/)
+#  QS CORE finds Navisworks on the PC, installs / updates / removes the add-in (the add-in's own
+#  build_and_install.bat does the build with the C# compiler that comes with Windows), and reads the
+#  points the Point Coordinate Spotter saved (%APPDATA%\PointSpotter) - export them to Excel without
+#  opening Navisworks.
+# =============================================================================
+NAVIS_ADDINS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "navisworks_addins")
+PCS_NAME = "PointSpotter"                     # folder / DLL name (kept, so saved data and installs carry over)
+PCS_TITLE = "Spotter Takeoff Studio"          # v8.7: the add-in's name since its v3.33 (was Point Coordinate Spotter)
+PCS_SLOGAN = "Draw it · Find it · Filter it · Quantify it"
+try:
+    import qs_spotter as QSP                  # v8.7: reads the add-in's take-off Excel back (next to this file)
+except Exception:  # pragma: no cover
+    QSP = None
+PCS_UNITS_M = {"meters": 1.0, "metres": 1.0, "millimeters": 0.001, "millimetres": 0.001, "centimeters": 0.01,
+               "centimetres": 0.01, "kilometers": 1000.0, "kilometres": 1000.0, "feet": 0.3048, "inches": 0.0254,
+               "yards": 0.9144, "miles": 1609.344}
+
+
+def pcs_source_dir():
+    return os.path.join(NAVIS_ADDINS, PCS_NAME)
+
+
+def pcs_bundled_version():
+    """Version of the add-in shipped with QS CORE (src/Log.cs: Version = "1.16")."""
+    try:
+        with open(os.path.join(pcs_source_dir(), "src", "Log.cs"), encoding="utf-8-sig", errors="replace") as fh:
+            m = re.search(r'Version\s*=\s*"([^"]+)"', fh.read())
+            return m.group(1) if m else "?"
+    except OSError:
+        return "?"
+
+
+def pcs_data_dir():
+    return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "PointSpotter")
+
+
+def navis_find_installs():
+    """Every Navisworks Manage / Simulate on this PC (the same search as the add-in installer): Program Files
+    on each local fixed drive + the installed-programs list. Freedom is skipped (no add-in support).
+    -> [dict(path, name, addin (dll path or ''), addin_time)]"""
+    cands = []
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            for i in range(26):
+                if mask & (1 << i):
+                    root = "%s:\\" % chr(65 + i)
+                    if ctypes.windll.kernel32.GetDriveTypeW(root) != 3:          # DRIVE_FIXED only
+                        continue
+                    for base in ("Program Files\\Autodesk", "Program Files (x86)\\Autodesk", "Autodesk"):
+                        d_ = os.path.join(root, base)
+                        if os.path.isdir(d_):
+                            cands += [os.path.join(d_, n) for n in os.listdir(d_) if n.lower().startswith("navisworks")]
+        except Exception:
+            pass
+        try:
+            import winreg
+            for hive_key in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                             r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"):
+                try:
+                    k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, hive_key)
+                except OSError:
+                    continue
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    try:
+                        sk = winreg.OpenKey(k, winreg.EnumKey(k, i))
+                        name = str(winreg.QueryValueEx(sk, "DisplayName")[0])
+                        if "navisworks" in name.lower():
+                            cands.append(str(winreg.QueryValueEx(sk, "InstallLocation")[0]))
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    out, seen = [], set()
+    for c_ in cands:
+        c_ = (c_ or "").strip().strip('"').rstrip("\\/")
+        if not c_ or not os.path.isfile(os.path.join(c_, "Autodesk.Navisworks.Api.dll")):
+            continue
+        key = os.path.normcase(os.path.abspath(c_))
+        if key in seen or "freedom" in os.path.basename(c_).lower():
+            continue
+        seen.add(key)
+        dll = os.path.join(c_, "Plugins", PCS_NAME, PCS_NAME + ".dll")
+        out.append(dict(path=c_, name=os.path.basename(c_), addin=dll if os.path.isfile(dll) else "",
+                        addin_time=os.path.getmtime(dll) if os.path.isfile(dll) else None))
+    return sorted(out, key=lambda d: d["name"])
+
+
+def navis_running():
+    """True while Navisworks (Roamer.exe) is open - the add-in DLL is locked then."""
+    if sys.platform != "win32":
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Roamer.exe", "/NH"], capture_output=True, text=True,
+                             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return "roamer.exe" in out.lower()
+    except Exception:
+        return False
+
+
+def pcs_settings():
+    """The add-in's settings.txt (output unit, calibration offsets, ID prefix, decimals)."""
+    s = dict(OutputUnit="Meters", OffsetX=0.0, OffsetY=0.0, OffsetZ=0.0, Prefix="", Decimals=3)
+    try:
+        with open(os.path.join(pcs_data_dir(), "settings.txt"), encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                k, _, v = line.strip().partition("=")
+                if k in ("OffsetX", "OffsetY", "OffsetZ"):
+                    try:
+                        s[k] = float(v)
+                    except ValueError:
+                        pass
+                elif k == "Decimals":
+                    try:
+                        s[k] = max(0, min(8, int(v)))
+                    except ValueError:
+                        pass
+                elif k in ("OutputUnit", "Prefix"):
+                    s[k] = v
+    except OSError:
+        pass
+    return s
+
+
+def pcs_sessions(folder=None):
+    """Point lists saved by the add-in (one per model): [dict(file, model, units, points, saved)]."""
+    folder = folder or os.path.join(pcs_data_dir(), "sessions")
+    out = []
+    if not os.path.isdir(folder):
+        return out
+    for f in sorted(os.listdir(folder)):
+        if not f.lower().endswith(".json"):
+            continue
+        p_ = os.path.join(folder, f)
+        try:
+            d = pcs_load(p_)
+        except Exception:
+            continue
+        out.append(dict(file=p_, model=d["model"], units=d["units"], points=d["points"],
+                        saved=os.path.getmtime(p_)))
+    return sorted(out, key=lambda d: -d["saved"])
+
+
+def pcs_load(path):
+    """One saved point list (.json written by the add-in, DataContractJsonSerializer)."""
+    with open(path, encoding="utf-8-sig") as fh:
+        d = json.load(fh)
+    pts = sorted((p for p in (d.get("Points") or []) if isinstance(p, dict)), key=lambda p: p.get("Number") or 0)
+    return dict(model=d.get("Model") or os.path.splitext(os.path.basename(path))[0], units=d.get("Units") or "",
+                points=pts)
+
+
+def pcs_out(p, model_units, s):
+    """Model point -> reported X/Y/Z, exactly as the add-in reports it (unit conversion, then calibration)."""
+    if s["OutputUnit"] == "Model units":
+        f = 1.0
+    else:
+        a, b = PCS_UNITS_M.get(str(model_units).lower(), 0), PCS_UNITS_M.get(str(s["OutputUnit"]).lower(), 0)
+        f = a / b if a > 0 and b > 0 else 1.0
+    return (float(p.get("X") or 0) * f + s["OffsetX"], float(p.get("Y") or 0) * f + s["OffsetY"],
+            float(p.get("Z") or 0) * f + s["OffsetZ"])
+
+
+def pcs_model_name(model):
+    """File name of the Navisworks model (the path is a Windows path, whatever OS reads it)."""
+    import ntpath
+    return ntpath.basename(str(model or "")) or "?"
+
+
+def QSP_model(model):
+    """Model shown on the Take-off Review (file name of a Windows path)."""
+    return pcs_model_name(model) if model else "-"
+
+
+def pcs_label(p, s):
+    return p.get("Name") or "%s%03d" % (s["Prefix"], int(p.get("Number") or 0))
+
+
+def pcs_snap_counts(points):
+    """Same rule as the add-in: Surface = no snap, Imported = read from a file, everything else = snapped."""
+    sur = sum(1 for p in points if p.get("Snap") == "Surface")
+    imp = sum(1 for p in points if p.get("Snap") == "Imported")
+    return dict(surface=sur, imported=imp, snapped=len(points) - sur - imp)
+
+
+def write_pcs_workbook(path, sessions, s):
+    """Excel of the saved points: one 'Points' sheet (all models, flat) + one 'Models' summary."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Points"
+    unit = s["OutputUnit"]
+    hdr = ["Model", "No.", "Point", "X (%s)" % unit, "Y (%s)" % unit, "Z (%s)" % unit, "Snap", "Element",
+           "Viewpoint", "Created", "Shown"]
+    ws.append(hdr)
+    fill = PatternFill("solid", fgColor="1F3864")
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = fill
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    fmt = "0" + ("." + "0" * s["Decimals"] if s["Decimals"] else "")
+    for ses in sessions:
+        model = pcs_model_name(ses["model"])
+        for p in ses["points"]:
+            x, y, z = pcs_out(p, ses["units"], s)
+            ws.append([model, int(p.get("Number") or 0), pcs_label(p, s), x, y, z, p.get("Snap") or "",
+                       p.get("Element") or "", p.get("Viewpoint") or "", p.get("Created") or "",
+                       "No" if p.get("Hidden") else "Yes"])
+            for col in (4, 5, 6):
+                ws.cell(ws.max_row, col).number_format = fmt
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    for col, w in zip("ABCDEFGHIJK", (28, 7, 12, 16, 16, 12, 12, 34, 16, 20, 8)):
+        ws.column_dimensions[col].width = w
+    sm = wb.create_sheet("Models")
+    sm.append(["Model", "Model units", "Points", "Snapped", "Surface only", "Imported", "Output unit", "Offset X",
+               "Offset Y", "Offset Z"])
+    for c in sm[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = fill
+    for ses in sessions:
+        sn = pcs_snap_counts(ses["points"])
+        sm.append([str(ses["model"]), ses["units"], len(ses["points"]), sn["snapped"], sn["surface"], sn["imported"],
+                   unit, s["OffsetX"], s["OffsetY"], s["OffsetZ"]])
+    for col, w in zip("ABCDEFGHIJ", (60, 12, 9, 10, 13, 10, 12, 12, 12, 12)):
+        sm.column_dimensions[col].width = w
+    wb.save(path)
+    return path
+
+
+# ---------- motion system (v7.5) ----------
+# One restrained motion language for the whole app: hover 150 ms, entrance 240 ms + 45 ms stagger,
+# ease-out (like CSS cubic-bezier(.2, .7, .2, 1)). Animations only change a few canvas items per frame, never
+# redraw a page, stop while a job runs, and are skipped when Windows has "Show animations" turned off.
+MOTION_HOVER = 0.15
+MOTION_ENTER = 0.24
+MOTION_STAGGER = 0.045
+
+
+def ease_out(p):
+    p = max(0.0, min(1.0, p))
+    return 1 - (1 - p) ** 3
+
+
+def ease_back(p):
+    """Ease-out with a small overshoot (success badge pop)."""
+    p = max(0.0, min(1.0, p))
+    k = 1.70158
+    return 1 + (k + 1) * (p - 1) ** 3 + k * (p - 1) ** 2
+
+
+_REDUCED_MOTION = None
+
+
+def os_reduced_motion():
+    """Windows: Settings > Accessibility > Visual effects > 'Animation effects' off -> True. Read once."""
+    global _REDUCED_MOTION
+    if _REDUCED_MOTION is None:
+        _REDUCED_MOTION = False
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                on = ctypes.c_int(1)
+                if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0):   # CLIENTAREAANIMATION
+                    _REDUCED_MOTION = not bool(on.value)
+            except Exception:
+                pass
+    return _REDUCED_MOTION
+
+
 class ProgressHUD(tk.Canvas):
     """Floating progress panel (bottom-right): every load / run / tool shows a live % with a segmented
     bar chart, elapsed time and ETA. It reads the app's progress bar and busy flags, so every job that
@@ -10891,6 +12709,8 @@ class ProgressHUD(tk.Canvas):
                 pass
             self._cost = self._cost * .7 + (time.perf_counter() - t) * .3
             delay = 50 if self._cost < 0.012 else (120 if self._cost < 0.04 else 300)
+            if self.phase == "done" and self.t_end and now - self.t_end < 0.6:
+                delay = min(delay, 20)                     # smooth success pop (0.6 s, nothing else running)
         self.after(delay, self._tick)
 
     def _set(self, item, **kw):
@@ -10921,6 +12741,7 @@ class ProgressHUD(tk.Canvas):
             it["bar"] = self.create_rectangle(66, H / 2 - 3, 66, H / 2 + 3, fill=acc, outline="")
         else:
             it["dot"] = self.create_oval(14, 13, 22, 21, fill=acc, outline="")
+            it["chk"] = self.create_line(-10, 0, -10, 0, fill=card, width=2, capstyle="round", joinstyle="round")
             it["head"] = self.create_text(30, 17, text="", anchor="w", fill=acc, font=(c["font"], 8, "bold"))
             it["time"] = self.create_text(W - 14, 17, text="", anchor="e", fill=mut, font=(c["font"], 8))
             it["pct"] = self.create_text(14, 46, text="", anchor="w", fill=fg, font=(c["font"], 21, "bold"))
@@ -10947,7 +12768,7 @@ class ProgressHUD(tk.Canvas):
             else:
                 v = 0.0
         if self.phase == "done":
-            v = 100.0
+            v = self.disp = 100.0                      # "COMPLETED" always reads 100 %
         indet = v is None or (self.phase == "busy" and v <= 0.0 and now - self.t0 > 0.6)
         if v is not None:
             self.disp += (v - self.disp) * 0.3
@@ -10984,10 +12805,20 @@ class ProgressHUD(tk.Canvas):
             else:
                 self._coords(it["bar"], x1, H / 2 - 3, x1 + (x2 - x1) * self.disp / 100, H / 2 + 3)
             return
-        head = {"busy": "PROCESSING", "done": "✓  COMPLETED", "fail": "⚠  STOPPED WITH AN ERROR"}[self.phase]
+        head = {"busy": "PROCESSING", "done": "COMPLETED", "fail": "⚠  STOPPED WITH AN ERROR"}[self.phase]
         self._set(it["head"], text=head)
         blink = self.phase != "busy" or int(now * 2) % 2 == 0
-        self._set(it["dot"], fill=acc if blink else blend(card, acc, .3))
+        if self.phase == "done" and self.t_end:            # success: the dot pops into a check badge
+            tp = now - self.t_end
+            r_ = 4 + 5 * (ease_back(tp / 0.32) if getattr(a, "_motion_ok", lambda: False)() or tp > 0.32 else 1.0)
+            self._coords(it["dot"], 18 - r_, 17 - r_, 18 + r_, 17 + r_)
+            q = r_ / 9.0
+            self._coords(it["chk"], 18 - 4 * q, 17, 18 - 1 * q, 17 + 3 * q, 18 + 4.5 * q, 17 - 3.5 * q)
+            self._set(it["dot"], fill=acc)
+        else:
+            self._coords(it["dot"], 14, 13, 22, 21)
+            self._coords(it["chk"], -10, 0, -10, 0)
+            self._set(it["dot"], fill=acc if blink else blend(card, acc, .3))
         self._set(it["time"], text="%s   ⏱ %d:%02d" % (eta, el // 60, el % 60))
         try:
             job = str(a.lbl_pct.cget("text"))
@@ -11005,6 +12836,9 @@ class ProgressHUD(tk.Canvas):
         hmax = 26
         lit = n * self.disp / 100.0
         off = blend(card, fg, .10)
+        shine = None                                       # one light sweep along the bar when the job is done
+        if self.phase == "done" and self.t_end and now - self.t_end < 0.6 and getattr(a, "_motion_ok", lambda: False)():
+            shine = (now - self.t_end) / 0.6 * (n + 6) - 3
         for i, rid in enumerate(it["seg"]):
             if indet:
                 p = (el * 14) % (n + 10) - 5
@@ -11019,6 +12853,8 @@ class ProgressHUD(tk.Canvas):
                 if f > 0 and lit - i < 3 and self.phase == "busy":
                     hh *= 0.88 + 0.12 * (0.5 + 0.5 * math.sin(now * 7 - i))
                 col = blend(off, blend(acc, c["accent2"], i / n * .55), f) if f > 0 else off
+            if shine is not None:
+                col = blend(col, "#FFFFFF", .45 * max(0.0, 1.0 - abs(i - shine) / 3.0))
             self._coords(rid, x0 + i * sw + 1, yb - hh, x0 + (i + 1) * sw - 1, yb)
             self._set(rid, fill=col)
         if self.phase == "busy" and not indet and 0 < lit < n:     # leading-edge glow
@@ -11028,14 +12864,14 @@ class ProgressHUD(tk.Canvas):
             self._coords(it["edge"], -10, 0, -10, 0)
 
 
-class App(tk.Tk):
+class App(StripPageMixin, tk.Tk):
     def __init__(self):
         try:
             sys.setswitchinterval(0.001)     # UI thread gets the GIL back within 1 ms while workers compute
         except Exception:
             pass
         super().__init__()
-        self.title("%s  ·  %s" % (APP_NAME, APP_TAGLINE.title().replace("Qs", "QS")))
+        self.title("%s v%s  ·  %s" % (APP_NAME, APP_VERSION, APP_TAGLINE.title().replace("Qs", "QS")))
         self.geometry("1440x880")
         try:
             self._icons = [logo_photo(self, n) for n in (64, 32)]
@@ -11159,6 +12995,7 @@ class App(tk.Tk):
         data["t3_excl_v2"] = True
         data["last_page"] = self.cfg.get("last_page", "home")
         data["guides_closed"] = list(self.cfg.get("guides_closed", []))
+        data["mat_from_to"] = [list(r) for r in getattr(self, "t3_rn_rules", [])]
         data["rn_rules"] = [list(r) for r in getattr(self, "rn_rules", [])][:20000]
         data["sheets"] = {k: v.get() for k, v in self.v_sheets.items()}
         data["columns"] = [k for k in COL_KEYS if k in self.sel_cols]
@@ -11261,7 +13098,17 @@ class App(tk.Tk):
         self.v_fp_width = V("fp_width", "20")                 # polyline global width (mm) - not a lineweight
         self.v_fp_material = V("fp_material", True, tk.BooleanVar)
         self.v_fp_number = V("fp_number", True, tk.BooleanVar)          # room number -> polyline Thickness
+        self.v_fp_tol = V("fp_tol_mm", "5")                  # ends closer than this touch; area precision = tol/50
+        self.v_fp_snap = V("fp_snap_mm", "50")               # drafting gaps closed up to this
+        self.v_fp_side = V("fp_side_gap", "1.2")             # door beside a wall (m)
+        self.v_fp_kinds = V("fp_kinds", "floor")             # floor,ceiling,walls
+        self.v_fp_ceil_h = V("fp_ceil_h", "3.00")
+        self.v_fp_wall_h = V("fp_wall_h", "3.00")
+        self.v_fp_wall_ceil = V("fp_wall_to_ceiling", True, tk.BooleanVar)
+        self.v_fp_doors = V("fp_doors", True, tk.BooleanVar)
         self.v_fp_start = V("fp_number_start", "1")
+        self.v_fp_ntxt = V("fp_number_text", True, tk.BooleanVar)       # number also printed as a TEXT
+        self.v_fp_text_mm = V("fp_number_text_mm", "250")
         self.v_wr_mode = V("wr_mode", "rooms")
         self.v_rattr = V("room_attr_tag", "")
         self.v_tlayers = V("text_layers", "*")
@@ -11308,6 +13155,9 @@ class App(tk.Tk):
             self.v_t3_excl.set("")                     # v5.6: every opening is read - Excel formulas decide
         self.v_fr_steps = V("facade_count_steps", False, tk.BooleanVar)
         self.v_fr_out = V("facade_excel_output", "")
+        self.v_t3_auto = V("facade_auto_export", False, tk.BooleanVar)   # off: read → choose → Export
+        self.v_t3_delim = V("share_delimiter", "@")
+        globals()["SPLIT_DELIM"] = (self.v_t3_delim.get() or "@").strip() or "@"
         self.v_t3_facade = V("t3_facade", True, tk.BooleanVar)
         self.v_t3_view = tk.StringVar(value="Detail")
         self.v_fr_small = V("facade_count_below", 2.0, tk.DoubleVar)
@@ -11331,6 +13181,14 @@ class App(tk.Tk):
             if var.get() not in allowed:
                 var.set(allowed[0])
         self.v_csv = V("csv", False, tk.BooleanVar)
+        # v8.7 Floors · zones · units check
+        self.v_floors_on = V("floors_on", True, tk.BooleanVar)
+        self.v_floor_rules = V("floor_rules", "")
+        self.v_zone_layers = V("zone_layers", "")
+        self.v_zones_file = V("zones_file", "")
+        self.v_units_check = V("units_check", QQ.UNITS_CHECK_MODES[0] if QQ else "Off")
+        if QQ is not None and self.v_units_check.get() not in QQ.UNITS_CHECK_MODES:
+            self.v_units_check.set(QQ.UNITS_CHECK_MODES[0])
         if self.v_combrows.get() not in COMBINE_MODES:
             self.v_combrows.set("Per drawing")
         saved_cols = g("columns", None)
@@ -11375,18 +13233,20 @@ class App(tk.Tk):
     # ======================================================================
     NAV = [("home", "🏠", "Home"), ("drawings", "📂", "Drawings"), ("quant", "📊", "Quantities"),
            ("t2d", "📐", "2D Takeoff"), ("t3d", "🧊", "3D Facade"), ("cad", "🛠", "CAD Tools"),
-           ("pdf", "📄", "PDF Tools"), None, ("log", "📜", "Log"), ("settings", "⚙", "Settings")]
+           ("pdf", "📄", "PDF Tools"), ("navis", "🧭", "Navisworks"), None, ("log", "📜", "Log"), ("settings", "⚙", "Settings")]
     PAGE_INFO = {
         "home": ("Home", ""),
         "drawings": ("Drawings", "Pick the CAD files to work on - every tool runs on the ticked drawings."),
         "quant": ("Quantities to Excel", "Areas, lengths, volumes and every object property of all ticked drawings "
                                          "- like DATAEXTRACTION, in one run."),
-        "t2d": ("2D Takeoff", "Room schedule & FF&E · plaster, paint, floor & ceiling · sum and count texts."),
+        "t2d": ("2D Takeoff", "Room polylines from your layers · floor, ceiling & wall quantities · FF&E · text sums."),
         "t3d": ("3D Facade Takeoff", "Union solids · openings, borders, numbering & size layers (ZSUB / ZBORDER / ZLABEL / RDIMLAY) · "
                                      "subcontractor materials · net quantity per wall."),
         "cad": ("CAD Tools", "Change the drawings: rename layers, blocks, materials… · write labels · "
                              "openings → regions."),
         "pdf": ("PDF Tools", "Take-offs read straight from drawing PDFs - FF&E loose furniture counted from the legend tags."),
+        "navis": ("Navisworks Tools", "Add-ins for Navisworks Manage / Simulate - installed and kept up to date from "
+                                      "here, their results read back into Excel."),
         "log": ("Log", "Everything the program did, step by step."),
         "settings": ("Settings", "DWG reader engine, units, output folder and appearance."),
     }
@@ -11397,6 +13257,14 @@ class App(tk.Tk):
         "quant": ["Tick the drawings on the Drawings page.",
                   "Default = everything. Tick Quick Select only to keep certain layers, materials, blocks…",
                   "Run extraction → Excel with Data Extraction + breakdown sheets."],
+        "2D Takeoff": ["📋 List all layers of the ticked drawing, tick the wall + column layers.",
+                       "Set the drawing accuracy (tolerances in mm / m).",
+                       "Generate: choose Flooring / Ceiling / Walls + heights, then layer & style.",
+                       "Polylines are drawn (room name = Material, number = Thickness) + Excel."],
+        "Strip Take-off": ["Choose a preset or set the type layers (Name = layer patterns).",
+                           "Set the strip width range and the edge: inner · outer · centre.",
+                           "Room name / number text layers → Material = {name}-{no}.",
+                           "Run → _STRIP copy with clean polylines + legend, and Excel per room."],
         "Rooms & FF&E": ["Rooms are closed polylines / regions on the boundary layers, names are texts inside.",
                          "Set the layers, wall height and door blocks (doors are deducted).",
                          "Build → room schedule, finishes and FF&E matrix in Excel."],
@@ -11422,6 +13290,15 @@ class App(tk.Tk):
         "Subcontractor Materials": ["Type the subcontractor names in order (1st share → Subcontractor 1).",
                                     "Find split materials (30%-70%…) in the ticked drawings.",
                                     "Rename → ALPHA-30%@BETA-70%."],
+        "Spotter Studio": ["Close Navisworks, press Install / update (Windows asks for admin once).",
+                                   "Navisworks › Tool add-ins › Spotter Takeoff Studio: points, zones from DWG, "
+                                   "Quick Find, selection sets, markup and the CSI take-off.",
+                                   "Take-off window › Export Excel - then read it on the Take-off Review tab.",
+                                   "Saved points: pick the model below › Export Excel (no Navisworks needed)."],
+        "Take-off Review": ["Open the take-off Excel exported by Spotter Takeoff Studio.",
+                            "Filter by zone, floor, unit, CSI division - or only the lines to look at.",
+                            "KPIs, the chart and the add-in's own Checks (OK / CHECK) update at once.",
+                            "Export the filtered lines to Excel, with live totals per unit."],
         "FF&E Take-Off": ["Pick the FF&E plan PDFs (or a folder) - vector PDFs, or scanned with OCR.",
                           "Item names = the legend titles (Furniture / Cushion / Curtain …).",
                           "Count → Excel + numbered PDFs. Review / correct in the full FF&E app."],
@@ -11596,12 +13473,15 @@ class App(tk.Tk):
         return b
 
     def show_page(self, key):
+        prev = getattr(self, "cur_page", None)
         self.cur_page = key
         self.pages[key].tkraise()
         self._paint_nav()
         if key == "drawings":
             self._tab_changed()
         elif key == "home":
+            if prev != "home":
+                self._home_enter_pending = True           # back to Home on purpose: the cards slide in again
             self._home_refresh()
         elif key == "quant" and getattr(self, "_props_stale", False):
             self.after(300, self._auto_props)
@@ -11664,6 +13544,44 @@ class App(tk.Tk):
         self._nav_hot = None
         self.theme.listeners.append(lambda c: self._paint_nav())
 
+    def _nav_tools(self):
+        """One level of navigation: every tool of 2D / 3D / CAD / PDF is its own entry in the rail, right under
+        its section, and the tool tab strips are hidden (tabs inside tabs were hard to find)."""
+        st = self.theme.style
+        st.layout("Flat.TNotebook.Tab", [])
+        st.configure("Flat.TNotebook", borderwidth=0, tabmargins=0, padding=0)
+        self.nav_subs = {}
+        for nb_name, page in self._nb_page.items():
+            try:
+                nb = self.nametowidget(nb_name)
+            except (KeyError, tk.TclError):
+                continue
+            nb.configure(style="Flat.TNotebook")
+            nb.bind("<<NotebookTabChanged>>", lambda e: self._paint_nav(), add="+")
+            tabs = nb.tabs()
+            if len(tabs) < 2 or page not in self.nav_items:
+                continue
+            last = self.nav_items[page][0]
+            for t in tabs:
+                txt = nb.tab(t, "text").strip()
+                for long_, short in (("ZSUB · ZBORDER · ZLABEL", "Regions & labels"),
+                                     ("Subcontractor Materials", "Subcontractors")):
+                    txt = txt.replace(long_, short)
+                row = tk.Frame(self.nav_frame, bd=0, cursor="hand2")
+                row.pack(fill="x", padx=(34, 10), pady=0, after=last)
+                last = row
+                dot = tk.Frame(row, width=2, bd=0)
+                dot.pack(side="left", fill="y", pady=3)
+                tx = tk.Label(row, text=txt, anchor="w", bd=0, padx=10, pady=4, cursor="hand2")
+                tx.pack(side="left", fill="x", expand=True)
+                for w_ in (row, dot, tx):
+                    w_.bind("<Button-1>", lambda e, p_=page, nb=nb, t=t: (self.show_page(p_), nb.select(t),
+                                                                          self._paint_nav()))
+                    w_.bind("<Enter>", lambda e, t=t: self._nav_hover(("sub", t), True))
+                    w_.bind("<Leave>", lambda e, t=t: self._nav_hover(("sub", t), False))
+                self.nav_subs[t] = (row, dot, tx, page, nb)
+        self._paint_nav()
+
     def _nav_hover(self, key, on):
         self._nav_hot = key if on else None
         self._paint_nav()
@@ -11690,6 +13608,17 @@ class App(tk.Tk):
             ic.configure(fg=c["accent"] if sel else c["fg"])
             tx.configure(fg=c["accent"] if sel else c["fg"], font=self.theme.font(11, "bold" if sel else "normal"))
             badge.configure(fg=c["muted"], font=self.theme.font(9, "bold"))
+        for t, (row, dot, tx, page, nb) in getattr(self, "nav_subs", {}).items():
+            try:
+                sel = page == cur and nb.select() == t
+            except tk.TclError:
+                sel = False
+            hot = self._nav_hot == ("sub", t)
+            rb = blend(bg, c["accent"], .10) if sel else (blend(bg, c["fg"], .06) if hot else bg)
+            row.configure(bg=rb)
+            dot.configure(bg=c["accent"] if sel else blend(bg, c["fg"], .18))
+            tx.configure(bg=rb, fg=c["accent"] if sel else c["muted"],
+                         font=self.theme.font(10, "bold" if sel else "normal"))
 
     def _nav_badges(self):
         if hasattr(self, "nav_items"):
@@ -11702,17 +13631,29 @@ class App(tk.Tk):
              ("t3d", "🧊", "3D Facade Takeoff", "ZSUB · ZBORDER · ZLABEL · union\nsubcontractor split · net per wall"),
              ("cad", "🛠", "CAD Tools", "Rename layers, blocks, materials\nlabels on elements · openings"),
              ("drawings", "🔍", "Preview Drawings", "Look through the drawings\none by one, like a presentation"),
-             ("pdf", "📄", "PDF Tools", "FF&E loose furniture from plan PDFs\nlegend tags · rooms · numbered PDFs")]
+             ("pdf", "📄", "PDF Tools", "FF&E loose furniture from plan PDFs\nlegend tags · rooms · numbered PDFs"),
+             ("navis", "🧭", "Navisworks Tools", "Spotter Takeoff Studio add-in · zones\nCSI take-off review · points")]
 
     def _build_home(self, pg):
-        cv = tk.Canvas(pg, highlightthickness=0, bd=0)
+        cv = tk.Canvas(pg, highlightthickness=0, bd=0, takefocus=1)
         cv.grid(row=0, column=0, rowspan=2, sticky="nsew")
         self.home_cv = cv
         self._home_hot = None
+        self._home_press = None
+        self._home_focus = None                      # keyboard focus (Tab / arrows), shown only after a key
+        self._home_enter_pending = True              # the cards slide in the first time Home is shown
+        self._tile_p, self._tile_tgt, self._tile_job = {}, {}, None
         cv.bind("<Configure>", lambda e: self._home_draw())
         cv.bind("<Motion>", self._home_motion)
-        cv.bind("<Leave>", lambda e: (setattr(self, "_home_hot", None), self._home_draw()))
-        cv.bind("<Button-1>", self._home_click)
+        cv.bind("<Leave>", lambda e: (self._home_set_hot(None), setattr(self, "_home_press", None)))
+        cv.bind("<ButtonPress-1>", self._home_pressed)
+        cv.bind("<ButtonRelease-1>", self._home_click)
+        for k_, d_ in (("<Tab>", 1), ("<Right>", 1), ("<Down>", 3), ("<Shift-Tab>", -1), ("<Left>", -1),
+                       ("<Up>", -3)):
+            cv.bind(k_, lambda e, d_=d_: self._home_key_move(d_))
+        for k_ in ("<Return>", "<space>"):
+            cv.bind(k_, lambda e: self._home_launch(self._home_focus) if self._home_focus is not None else None)
+        cv.bind("<FocusOut>", lambda e: self.home_cv.delete("focusring"))
         self.theme.listeners.append(lambda c: self._home_draw())
 
     def _home_refresh(self):
@@ -11720,25 +13661,190 @@ class App(tk.Tk):
             self._home_draw()
             self._home_countup()
 
-    def _home_motion(self, e):
-        hot = None
+    def _home_tile_at(self, x, y):
         for key, (x1, y1, x2, y2) in getattr(self, "_home_rects", {}).items():
-            if x1 <= e.x <= x2 and y1 <= e.y <= y2:
-                hot = key
-        if hot != self._home_hot:
-            self._home_hot = hot
-            self.home_cv.configure(cursor="hand2" if hot else "")
-            self._home_draw()
+            if x1 <= x <= x2 and y1 - 4 <= y <= y2:
+                return key
+        return None
+
+    def _home_motion(self, e):
+        self._home_set_hot(self._home_tile_at(e.x, e.y))
+
+    def _home_set_hot(self, hot):
+        """Hover = only that card animates (lift, accent border, glow, bar) - the page is not redrawn."""
+        if hot == self._home_hot:
+            return
+        old, self._home_hot = self._home_hot, hot
+        self.home_cv.configure(cursor="hand2" if hot is not None else "")
+        for i in (old, hot):
+            if i is not None:
+                self._tile_tgt[i] = 1.0 if i == hot else 0.0
+        self._tiles_run()
+
+    def _home_pressed(self, e):
+        self.home_cv.focus_set()
+        self._home_kbd = False
+        self.home_cv.delete("focusring")
+        i = self._home_tile_at(e.x, e.y)
+        self._home_press = i
+        if i is not None:
+            self._tile_apply(i, self._tile_p.get(i, 0.0), pressed=True)
 
     def _home_click(self, e):
-        for i, (x1, y1, x2, y2) in getattr(self, "_home_rects", {}).items():
-            if x1 <= e.x <= x2 and y1 <= e.y <= y2:
-                key = self.TASKS[i][0]
-                if self.TASKS[i][2].startswith("Preview"):
-                    self._goto(self.tab_preview)
-                else:
-                    self.show_page(key)
-                return
+        i, pressed = self._home_tile_at(e.x, e.y), self._home_press
+        self._home_press = None
+        if pressed is not None:
+            self._tile_apply(pressed, self._tile_p.get(pressed, 0.0))
+        if i is not None and i == pressed:                # a click = press and release on the same card
+            self._home_launch(i)
+
+    def _home_launch(self, i):
+        key = self.TASKS[i][0]
+        if self.TASKS[i][2].startswith("Preview"):
+            self._goto(self.tab_preview)
+        else:
+            self.show_page(key)
+
+    def _home_key_move(self, d):
+        n = len(self.TASKS)
+        self._home_kbd = True
+        self._home_focus = (d if d > 0 else n + d) % n if self._home_focus is None else (self._home_focus + d) % n
+        self._home_ring()
+        return "break"
+
+    def _home_ring(self):
+        """Keyboard focus ring (cyan accent), shown only after Tab / arrow keys."""
+        cv = self.home_cv
+        cv.delete("focusring")
+        i = self._home_focus
+        if i is None or not getattr(self, "_home_kbd", False) or i not in getattr(self, "_home_rects", {}):
+            return
+        x1, y1, x2, y2 = self._home_rects[i]
+        dy = -3 * ease_out(self._tile_p.get(i, 0.0))
+        cv.create_rectangle(x1 - 4, y1 - 4 + dy, x2 + 4, y2 + 4 + dy, outline=self.theme.c["accent2"], width=2,
+                            dash=(4, 2), tags="focusring")
+
+    def _motion_ok(self):
+        """Animations on: the user's setting, Windows animation effects, and no job running (all CPU to the job)."""
+        try:
+            return bool(self.v_anim.get()) and not os_reduced_motion() and not self.running and \
+                not getattr(self, "labeling", False) and not getattr(self, "_cad_active", False) and \
+                not getattr(self, "_hud_jobs", 0)
+        except (AttributeError, tk.TclError):
+            return False
+
+    def _tiles_run(self):
+        if self._tile_job is None:
+            self._tile_t = time.perf_counter()
+            self._tile_job = self.after(1, self._tiles_tick)
+
+    def _tiles_tick(self):
+        """One timer for all cards: each frame moves only the cards still on their way (a few items each)."""
+        self._tile_job = None
+        now = time.perf_counter()
+        dt, self._tile_t = now - self._tile_t, now
+        step = dt / MOTION_HOVER if self._motion_ok() else 1.0
+        busy = False
+        for i, tgt in list(self._tile_tgt.items()):
+            p = self._tile_p.get(i, 0.0)
+            if p == tgt:
+                continue
+            p = min(tgt, p + step) if tgt > p else max(tgt, p - step)
+            self._tile_p[i] = p
+            self._tile_apply(i, p)
+            busy = busy or p != tgt
+        if busy:
+            self._tile_job = self.after(16, self._tiles_tick)
+
+    def _tile_apply(self, i, p, pressed=False):
+        """Paint card i at hover amount p (0 = rest, 1 = hover): lift, border, glow, shadow, bar, arrow."""
+        cv = self.home_cv
+        g = getattr(self, "_tile_geo", {}).get(i)
+        if g is None or getattr(self, "_home_entering", False):
+            return
+        c = self.theme.c
+        e = ease_out(p)
+        dy = -3 * e + (2 if pressed else 0)
+        try:
+            cv.move("t%d" % i, 0, dy - g["dy"])
+            g["dy"] = dy
+            ac, bg, card = g["ac"], c["bg"], c["card"]
+            rest = blend(card, c["fg"], .12)
+            cv.itemconfigure(g["frame"], outline=blend(rest, blend(ac, "#000000", .25) if pressed else ac, e),
+                             fill=blend(card, ac, .07 * e))
+            cv.itemconfigure(g["band"], fill=blend(card, ac, .07 + .07 * e))
+            for gid, a_ in zip(g["glow"], (.10, .22)):
+                cv.itemconfigure(gid, outline=blend(bg, ac, a_ * e), state="normal" if e > 0.02 else "hidden")
+            cv.itemconfigure(g["shadow"], fill=blend(bg, "#000000", (.30 if _lum(bg) < .45 else .10) * e),
+                             state="normal" if e > 0.02 else "hidden")
+            cv.coords(g["shadow"], g["x1"] + 3, g["y1"] + 7, g["x2"] + 3, g["y2"] + 7)
+            x1, y1b = g["x1"], g["y2"] + dy
+            cv.coords(g["bar"], x1, y1b - 2, x1 + 46 + (g["x2"] - x1 - 46) * e, y1b)
+            cv.coords(g["arrow"], g["x2"] - 16 + 4 * e, g["y2"] - 14 + dy)
+        except tk.TclError:
+            return
+        if i == self._home_focus and getattr(self, "_home_kbd", False):
+            self._home_ring()
+
+    def _home_entrance(self):
+        """Cards fade in from the background and rise 10 px, 45 ms apart (first show / back to Home only)."""
+        cv = self.home_cv
+        bg = self.theme.c["bg"]
+        tiles = []
+        for i in sorted(getattr(self, "_tile_geo", {})):
+            its = []
+            for it in cv.find_withtag("t%d" % i):
+                opts = {}
+                for o in ("fill", "outline"):
+                    try:
+                        v = cv.itemcget(it, o)
+                    except tk.TclError:
+                        continue
+                    if v and v.startswith("#") and len(v) == 7:
+                        opts[o] = v
+                if opts:
+                    its.append((it, opts))
+            tiles.append((i, its))
+        if not tiles:
+            return
+        t0 = time.perf_counter()
+        state = {i: 0.0 for i, _ in tiles}
+
+        def paint(i, its, f):
+            e = ease_out(f)
+            off = 10 * (1 - e)
+            cv.move("t%d" % i, 0, off - state[i])
+            state[i] = off
+            for it, opts in its:
+                cv.itemconfigure(it, **{o: blend(bg, v, e) for o, v in opts.items()})
+
+        for i, its in tiles:
+            paint(i, its, 0.0)
+        self._home_entering = True
+
+        def tick():
+            t = time.perf_counter() - t0
+            done = True
+            try:
+                for i, its in tiles:
+                    f = (t - i * MOTION_STAGGER) / MOTION_ENTER if self._motion_ok() else 1.0
+                    if f <= 0:
+                        done = False
+                        continue
+                    f = min(1.0, f)
+                    if state[i] != 10 * (1 - ease_out(f)) or f >= 1.0:
+                        paint(i, its, f)
+                    done = done and f >= 1.0
+            except tk.TclError:
+                done = True
+            if done:
+                self._home_entering = False
+                for i, _its in tiles:                         # a card already under the mouse lifts now
+                    if i == self._home_hot:
+                        self._tile_apply(i, self._tile_p.get(i, 0.0))
+            else:
+                self.after(16, tick)
+        self.after(16, tick)
 
     def _home_draw(self):
         cv = self.home_cv
@@ -11768,7 +13874,9 @@ class App(tk.Tk):
         cv.create_text(x0 + 90, top + 66, text=APP_NAME, anchor="w", fill=c["fg"], font=(c["font"], 32, "bold"))
         cv.create_text(x0 + 32, top + 112, text=APP_TAGLINE, anchor="w", fill=c["muted"],
                        font=(c["font"], 10, "bold"))
-        cv.create_text(x0 + 32, top + 136, text=APP_MOTTO, anchor="w", fill=acc, font=(c["font"], 13, "bold"))
+        self._motto_build("home", cv, x0 + 32, top + 136, (c["font"], 13, "bold"), acc,
+                          blend(blend(c["card"], acc, .16 if dark else .08), c["card"], .3),
+                          decode=getattr(self, "_home_enter_pending", False))
         cv.create_text(x0 + 32, top + 158, text=APP_PILLARS, anchor="w", fill=c["muted"], font=(c["font"], 10))
         self._hero_box = (max(x0 + 470, xr - 560), top + 14, xr - 18, top + hh - 14)
         self._hero_paint()
@@ -11781,37 +13889,57 @@ class App(tk.Tk):
         y += 16
         cols = 3 if w > 900 else 2
         gap = 14
-        cw = (xr - x0 - gap * (cols - 1)) / cols
         rows_n = (len(self.TASKS) + cols - 1) // cols
         chh = max(118, min(176, (h - y - 18 - gap * (rows_n - 1)) / rows_n))
         self._home_rects = {}
+        self._tile_geo = {}
         for i, (key, icon, title, desc) in enumerate(self.TASKS):
             r_, k_ = divmod(i, cols)
-            x1 = x0 + k_ * (cw + gap)
+            n_row = min(cols, len(self.TASKS) - r_ * cols)       # a short last row spreads over the full width
+            cw_r = (xr - x0 - gap * (n_row - 1)) / n_row
+            x1 = x0 + k_ * (cw_r + gap)
             y1 = y + r_ * (chh + gap)
-            x2, y2 = x1 + cw, y1 + chh
-            hot = self._home_hot == i
+            x2, y2 = x1 + cw_r, y1 + chh
             ac = acc if i % 2 == 0 else acc2
-            if hot:
-                for g_, a_ in ((6, .10), (3, .22)):
-                    cv.create_rectangle(x1 - g_, y1 - g_, x2 + g_, y2 + g_, outline=blend(c["bg"], ac, a_),
-                                        width=2)
-            cv.create_rectangle(x1, y1, x2, y2, fill=blend(c["card"], ac, .07 if hot else 0),
-                                outline=ac if hot else blend(c["card"], c["fg"], .12), width=1)
+            tg = ("tile", "t%d" % i)
+            # every card is drawn at rest; hover / press / entrance only re-colour and move its own items
+            shadow = cv.create_rectangle(x1 + 3, y1 + 7, x2 + 3, y2 + 7, fill=c["bg"], outline="", state="hidden")
+            glow = [cv.create_rectangle(x1 - g_, y1 - g_, x2 + g_, y2 + g_, outline=c["bg"], width=2,
+                                        state="hidden", tags=tg) for g_ in (6, 3)]
+            frame = cv.create_rectangle(x1, y1, x2, y2, fill=c["card"], outline=blend(c["card"], c["fg"], .12),
+                                        width=1, tags=tg)
             # illustration band
             band = min(64, chh * .42)
-            cv.create_rectangle(x1 + 1, y1 + 1, x2, y1 + band, fill=blend(c["card"], ac, .14 if hot else .07),
-                                outline="")
+            band_id = cv.create_rectangle(x1 + 1, y1 + 1, x2, y1 + band, fill=blend(c["card"], ac, .07),
+                                          outline="", tags=tg)
+            n0 = int(cv.create_line(0, 0, 0, 0))
+            cv.delete(n0)
             self._tile_art(cv, key if title != "Preview Drawings" else "preview", x2 - 132, y1 + 8, 118, band - 16,
-                           ac, c, hot)
-            cv.create_text(x1 + 18, y1 + band / 2, text=icon, anchor="w", font=("Segoe UI Emoji", 20), fill=ac)
+                           ac, c, False)
+            for it in cv.find_all():                      # the line art just drawn joins the card
+                if it > n0:
+                    cv.addtag_withtag("t%d" % i, it)
+                    cv.addtag_withtag("tile", it)
+            cv.create_text(x1 + 18, y1 + band / 2, text=icon, anchor="w", font=("Segoe UI Emoji", 20), fill=ac,
+                           tags=tg)
             cv.create_text(x1 + 18, y1 + band + 20, text=title.upper(), anchor="w", fill=c["fg"],
-                           font=(c["font"], 11, "bold"))
-            cv.create_text(x1 + 18, y1 + band + 30, text=desc, anchor="nw", fill=c["muted"], font=(c["font"], 9))
-            cv.create_text(x2 - 16, y2 - 14, text="LAUNCH  →", anchor="e", fill=ac,
-                           font=(c["font"], 9, "bold"))
-            cv.create_rectangle(x1, y2 - 2, x1 + (cw if hot else 46), y2, fill=ac, outline="")
+                           font=(c["font"], 11, "bold"), tags=tg)
+            cv.create_text(x1 + 18, y1 + band + 30, text=desc, anchor="nw", fill=c["muted"], font=(c["font"], 9),
+                           tags=tg)
+            arrow = cv.create_text(x2 - 16, y2 - 14, text="LAUNCH  →", anchor="e", fill=ac,
+                                   font=(c["font"], 9, "bold"), tags=tg)
+            bar = cv.create_rectangle(x1, y2 - 2, x1 + 46, y2, fill=ac, outline="", tags=tg)
             self._home_rects[i] = (x1, y1, x2, y2)
+            self._tile_geo[i] = dict(x1=x1, y1=y1, x2=x2, y2=y2, ac=ac, frame=frame, band=band_id, glow=glow,
+                                     shadow=shadow, bar=bar, arrow=arrow, dy=0.0)
+        for i, p_ in self._tile_p.items():                # a redraw (resize / theme) keeps the hovered card up
+            if p_ > 0 and i in self._tile_geo:
+                self._tile_apply(i, p_)
+        self._home_ring()
+        if self._home_enter_pending and cv.winfo_ismapped() and cv.winfo_width() > 50:
+            self._home_enter_pending = False
+            if self._motion_ok():
+                self._home_entrance()
         if not getattr(self, "_hero_job", None):
             self._hero_job = self.after(40, self._hero_anim)
 
@@ -11871,6 +13999,20 @@ class App(tk.Tk):
             cv.create_line(x + w * .4, y + h - 2, x + w * .6, y + h - 2, fill=dim, width=2)
             cx, cy = x + w / 2, y + (h - 8) / 2
             cv.create_polygon(cx - 7, cy - 9, cx - 7, cy + 9, cx + 10, cy, fill=ac, outline="")
+        elif key == "navis":                                 # model box + snapped, numbered point
+            cx, cy, s = x + w * .40, y + h / 2 + 2, min(w, h * 1.6) * .30
+            fr = [(cx - s, cy - s * .2), (cx + s * .3, cy - s * .2), (cx + s * .3, cy + s * .8), (cx - s, cy + s * .8)]
+            dx, dy = s * .55, -s * .45
+            bk = [(px + dx, py + dy) for px, py in fr]
+            cv.create_polygon(*[v for p_ in bk for v in p_], fill="", outline=dim, width=lw)
+            cv.create_polygon(*[v for p_ in fr for v in p_], fill=blend(c["card"], ac, .18), outline=ac, width=lw)
+            for (ax, ay), (bx, by) in zip(fr, bk):
+                cv.create_line(ax, ay, bx, by, fill=ac if (ax, ay) == fr[1] else dim, width=lw)
+            px_, py_ = bk[1]                                   # the snapped endpoint
+            cv.create_rectangle(px_ - 4, py_ - 4, px_ + 4, py_ + 4, outline="#2FBF71", width=2)
+            cv.create_line(px_, py_, px_ + 16, py_ - 9, fill=ac)
+            cv.create_rectangle(px_ + 16, py_ - 17, px_ + 44, py_ - 3, fill=ac, outline="")
+            cv.create_text(px_ + 30, py_ - 10, text="001", fill=c["card"], font=(c["font"], 7, "bold"))
         elif key == "pdf":                                   # document page + counted tags
             cv.create_polygon(x + w * .25, y + 2, x + w * .68, y + 2, x + w * .8, y + 14, x + w * .8, y + h - 2,
                               x + w * .25, y + h - 2, fill=blend(c["card"], ac, .14), outline=ac, width=lw)
@@ -12023,7 +14165,7 @@ class App(tk.Tk):
         ttk.Checkbutton(b, text="Show the welcome screen at startup", variable=self.v_show_welcome,
                         style="Panel.TCheckbutton", command=_sw).grid(row=1, column=0, columnspan=2, sticky="w",
                                                                       pady=(4, 0))
-        ttk.Button(b, text="👋  Show it now", command=self._replay_welcome).grid(row=1, column=2, sticky="e")
+        ttk.Button(b, text="Show it now", command=self._replay_welcome).grid(row=1, column=2, sticky="e")
         ttk.Checkbutton(b, text="Animations  (drawing draw-in, scan sweep, live home banner, counters)",
                         variable=self.v_anim, style="Panel.TCheckbutton",
                         command=lambda: (self._save_cfg(), self._home_refresh(), self._draw_header())).grid(
@@ -12210,9 +14352,30 @@ class App(tk.Tk):
         self.theme.listeners.append(lambda c: self._draw_header())
 
     def _set_theme(self, name):
+        """Theme switch: the window dims a touch, the new colours go on in one pass, then it fades back in
+        (180 ms) - the repaint of the pages is never seen half-done."""
         self.v_theme.set(name)
+        fade = self._motion_ok()
+        if fade:
+            try:
+                self.attributes("-alpha", 0.88)
+                self.update_idletasks()
+            except tk.TclError:
+                fade = False
         self.theme.apply(name)
         self._style_tags()
+        if fade:
+            t0 = time.perf_counter()
+
+            def up():
+                f = ease_out((time.perf_counter() - t0) / 0.18)
+                try:
+                    self.attributes("-alpha", 0.88 + 0.12 * f)
+                except tk.TclError:
+                    return
+                if f < 1:
+                    self.after(16, up)
+            self.after(16, up)
 
     def _swatch_click(self, e):
         item = self.header.find_withtag("current")
@@ -12283,7 +14446,7 @@ class App(tk.Tk):
         # brand: QS CORE one-piece mark + wordmark
         y0 = (h - 46) / 2 + (2 if orn == "najdi" else 0)
         logo = c["accent2"] if c["accent"].lower() == c["head"].lower() or name_is_bank(c) else c["accent"]
-        lh = draw_logo(cv, 22, y0 + 8, 38, logo, tags="logo")
+        draw_logo(cv, 22, y0 + 8, 38, logo, tags="logo")
         cv.create_rectangle(16, y0 - 2, 66, y0 + 48, outline="", fill="", tags="logo")
         cv.create_text(76, y0 + 15, text=APP_NAME, anchor="w", fill=c["head_fg"], font=(c["font"], 19, "bold"),
                        tags="logo")
@@ -12293,7 +14456,10 @@ class App(tk.Tk):
         bx = max(bx, 77 + tkfont.Font(family=c["font"], size=8, weight="bold").measure(APP_TAGLINE) + 26)
         if w > 1150:
             cv.create_line(bx, y0 + 6, bx, y0 + 42, fill=blend(c["head"], c["head_muted"], .45))
-            cv.create_text(bx + 18, y0 + 15, text=APP_MOTTO, anchor="w", fill=logo, font=(c["font"], 10, "bold"))
+            self._motto_build("header", cv, bx + 18, y0 + 15, (c["font"], 10, "bold"), logo, c["head"],
+                              decode=not getattr(self, "_motto_header_done", False))
+            if cv.winfo_ismapped():
+                self._motto_header_done = True            # the header decodes once, when the window shows
             cv.create_text(bx + 18, y0 + 36, text=APP_PILLARS, anchor="w", fill=c["head_muted"],
                            font=(c["font"], 9))
         # theme swatches + selector + signature
@@ -12316,6 +14482,104 @@ class App(tk.Tk):
         if platform and not getattr(self, "_hpulse_job", None):
             self._hpulse_t0 = time.time()
             self._hpulse_job = self.after(40, self._header_pulse)
+
+    # ---------- slogan: decode-in, AI gradient shimmer, signal line ----------
+    MOTTO_CYCLE = 7.0          # one shimmer every 7 s
+    MOTTO_SWEEP = 1.6          # the gradient band crosses the words in 1.6 s
+    MOTTO_GLYPHS = "01<>/{}[]#*+=:"
+
+    def _motto_build(self, where, cv, x, y, font, col, bg, decode=False):
+        """The slogan, built letter by letter:
+          · decode-in - on first show / back to Home the letters resolve left to right out of code glyphs
+          · shimmer   - every few seconds a soft accent → accent2 gradient band flows through the words
+          · signal    - a hairline under the words with a light pulse and a node that travels with the band
+        ~30 canvas items, re-coloured only while something moves; still while a job runs."""
+        tag = "motto_" + where
+        cv.delete(tag)
+        c = self.theme.c
+        dark = _lum(bg) < 0.45
+        base = blend(col, "#FFFFFF", .10) if dark else col
+        band = blend(c["accent2"], "#FFFFFF", .30) if dark else c["accent2"]
+        if band.lower() == base.lower() or _lum(band) == _lum(base):
+            band = blend(base, "#FFFFFF" if dark else "#000000", .45)
+        f = tkfont.Font(family=font[0], size=font[1], weight="bold")
+        width = max(1, f.measure(APP_MOTTO))
+        hgt = f.metrics("linespace")
+        yl = y + hgt * .62                                         # signal hairline under the words
+        cv.create_line(x, yl, x + width, yl, fill=blend(bg, col, .22), tags=tag)
+        pulse = cv.create_line(-50, yl, -50, yl, fill=band, width=2, capstyle="round", tags=tag)
+        node = cv.create_oval(-50, -50, -50, -50, fill=band, outline="", tags=tag)
+        chars = []
+        for i, ch in enumerate(APP_MOTTO):
+            if ch.strip():
+                cx = x + f.measure(APP_MOTTO[:i])
+                chars.append((cv.create_text(cx, y, text=ch, anchor="w", fill=base, font=font, tags=tag),
+                              cx + f.measure(ch) / 2, ch))
+        if not hasattr(self, "_motto"):
+            self._motto = {}
+        self._motto[where] = dict(cv=cv, chars=chars, x=x, y=y, yl=yl, w=width, base=base, band=band,
+                                  muted=blend(bg, col, .45), pulse=pulse, node=node, lit=None,
+                                  dec=time.time() if decode and self._motion_ok() else None)
+        if not getattr(self, "_motto_job", None):
+            self._motto_t0 = time.time()
+            self._motto_job = self.after(60, self._motto_tick)
+
+    def _motto_tick(self):
+        self._motto_job = None
+        moving = False
+        try:
+            live = self._motion_ok() and self._app_active()
+            now = time.time()
+            t = (now - self._motto_t0) % self.MOTTO_CYCLE
+            # band centre runs from before the first letter to after the last (smooth in / out)
+            s_ = ease_out(t / self.MOTTO_SWEEP) * 1.6 - 0.3 if live and t < self.MOTTO_SWEEP else None
+            for where, m in list(getattr(self, "_motto", {}).items()):
+                cv = m["cv"]
+                if not m["chars"] or not cv.winfo_exists() or not cv.find_withtag(m["chars"][0][0]):
+                    continue
+                if where == "home" and (getattr(self, "cur_page", "") != "home" or not cv.winfo_ismapped()):
+                    continue
+                # decode-in: letter i settles at 0.12 s + i × 24 ms; before that it cycles through code glyphs
+                if m["dec"] is not None:
+                    td = now - m["dec"]
+                    done = True
+                    for i, (it, _cx, ch) in enumerate(m["chars"]):
+                        t_i = 0.12 + i * 0.024
+                        if td < t_i:
+                            done = False
+                            g = self.MOTTO_GLYPHS[int(td * 40 + i * 7) % len(self.MOTTO_GLYPHS)]
+                            cv.itemconfigure(it, text=g, fill=m["muted"] if td < t_i - 0.08 else m["band"])
+                        elif td < t_i + 0.05:
+                            done = False
+                            cv.itemconfigure(it, text=ch, fill=m["band"])
+                        else:
+                            cv.itemconfigure(it, text=ch, fill=m["base"])
+                    m["dec"] = None if done or not live else m["dec"]
+                    m["lit"] = None
+                    moving = True
+                    continue
+                lit = []
+                for _it, cx, _ch in m["chars"]:
+                    u = (cx - m["x"]) / m["w"]
+                    d = abs(u - s_) / 0.22 if s_ is not None else 9
+                    lit.append(round((0.5 + 0.5 * math.cos(math.pi * d)) * 10) / 10 if d < 1 else 0.0)
+                if lit != m["lit"]:
+                    for (it, _cx, _ch), k_ in zip(m["chars"], lit):
+                        cv.itemconfigure(it, fill=blend(m["base"], m["band"], k_) if k_ else m["base"])
+                    m["lit"] = lit
+                if s_ is not None and -0.05 < s_ < 1.05:
+                    hx = m["x"] + max(0.0, min(1.0, s_)) * m["w"]
+                    cv.coords(m["pulse"], max(m["x"], hx - 46), m["yl"], hx, m["yl"])
+                    cv.coords(m["node"], hx - 2.5, m["yl"] - 2.5, hx + 2.5, m["yl"] + 2.5)
+                    moving = True
+                else:
+                    cv.coords(m["pulse"], -50, m["yl"], -50, m["yl"])
+                    cv.coords(m["node"], -50, -50, -50, -50)
+                moving = moving or s_ is not None
+            self._motto_job = self.after(33 if moving else 250, self._motto_tick)
+        except (tk.TclError, AttributeError, IndexError):
+            self._motto_job = self.after(500, self._motto_tick)
+
 
     def _header_pulse(self):
         """A light runs along the header's accent rail every few seconds (platform themes)."""
@@ -12527,6 +14791,27 @@ class App(tk.Tk):
         self._prop_changed()
         self._qs_toggled(save=False)
 
+        # FLOORS · ZONES · UNITS CHECK  (v8.7 - ideas from Spotter Takeoff Studio)
+        b = self._section(p, "Floors · zones · units check")
+        ttk.Checkbutton(b, text="Floor & discipline from the file / folder name", variable=self.v_floors_on,
+                        style="Panel.TCheckbutton").grid(row=0, column=0, columnspan=3, sticky="w")
+        self._row(b, 1, "Floor rules", ttk.Entry(b, textvariable=self.v_floor_rules),
+                  hint="Optional, before the automatic reading:  *_P1_* = Podium 1;  *GF* = Ground Floor")
+        self._row(b, 3, "Zone layers", ttk.Entry(b, textvariable=self.v_zone_layers),
+                  hint="Closed outlines named by the text inside  ·  e.g. *ZONE*  ·  blank = no zones")
+        self._row(b, 5, "Zones drawing", ttk.Entry(b, textvariable=self.v_zones_file),
+                  ttk.Button(b, text="…", width=3, command=self._browse_zones),
+                  hint="Optional  ·  one key plan for every drawing (same coordinates)")
+        self._row(b, 7, "Units check", ttk.Combobox(b, textvariable=self.v_units_check, state="readonly",
+                                                    values=QQ.UNITS_CHECK_MODES if QQ else ["Off"]))
+        ttk.Label(b, text="Excel gets Floor / Discipline / Zone columns, a Zone x Floor sheet (live SUMIFS) and a "
+                          "Checks sheet that keeps every total in step and lists the drawings to look at.",
+                  style="PanelMuted.TLabel", wraplength=330, justify="left").grid(row=8, column=0, columnspan=3,
+                                                                                 sticky="w", pady=(4, 0))
+        if QQ is None:
+            ttk.Label(b, text="⚠ qs_quality.py is missing next to QS CORE - these options are off.",
+                      style="PanelMuted.TLabel").grid(row=9, column=0, columnspan=3, sticky="w")
+
         # OUTPUT
         p = parents["output"]
         b = self._section(p, "Excel output")
@@ -12734,6 +15019,8 @@ class App(tk.Tk):
         self._build_tools_tab(tn2, tnc)
         self._build_3d_tab(self._page_body("t3d"))
         self._build_pdf_tab(self._page_body("pdf"))
+        self._build_navis_tab(self._page_body("navis"))
+        self._nav_tools()
 
         # ---- Settings
         sp = self._build_settings(self._page_body("settings"))
@@ -12771,7 +15058,8 @@ class App(tk.Tk):
         self.btn_stop.grid(row=0, column=4, padx=(14, 0))
         self.btn_open = ttk.Button(f, text="📂  Open last Excel", command=self._open_output, state="disabled")
         self.btn_open.grid(row=0, column=5, padx=(6, 0))
-        ttk.Label(f, text=SIGNATURE, style="Sig.TLabel").grid(row=0, column=6, padx=(12, 0))
+        ttk.Label(f, text="v" + APP_VERSION, style="Status.TLabel").grid(row=0, column=6, padx=(12, 0))
+        ttk.Label(f, text=SIGNATURE, style="Sig.TLabel").grid(row=0, column=7, padx=(8, 0))
 
     def _style_tags(self):
         c = self.theme.c
@@ -12868,6 +15156,12 @@ class App(tk.Tk):
         if d:
             self.v_root.set(os.path.normpath(d))
             self._scan()
+
+    def _browse_zones(self):
+        p_ = filedialog.askopenfilename(title="Zones drawing (closed outlines on the zone layers)",
+                                        filetypes=[("CAD drawings", "*.dwg *.dxf"), ("All files", "*.*")])
+        if p_:
+            self.v_zones_file.set(os.path.normpath(p_))
 
     def _browse_out(self):
         d = filedialog.askdirectory(title="Select output folder")
@@ -13175,7 +15469,13 @@ class App(tk.Tk):
             self.lbl_sel.configure(text="%d of %d drawings selected" % (n, m))
         if hasattr(self, "kpi") and not self.running:
             self.kpi["files"].set(n, ratio=(n / m) if m else None, animate=False)
-            self._pb_set(text="0 / %d  ·  0%%" % n)
+            # idle: the counter and the bar agree (not a full bar next to "0 / 3 · 0%")
+            hud = getattr(self, "hud", None)
+            fresh = hud is not None and hud.phase in ("busy", "done")      # a result on screen stays
+            if not fresh and not getattr(self, "prop_scanning", False):
+                self._pb_set(0, "0 / %d  ·  0%%" % n)
+            elif not fresh:
+                self._pb_set(text="0 / %d  ·  0%%" % n)
 
     def _toggle_iids(self, iids):
         leaves = [l for iid in iids for l in self._leaf_iids(iid)]
@@ -13319,7 +15619,25 @@ class App(tk.Tk):
         m.tk_popup(e.x_root, e.y_root)
 
     # ----- run --------------------------------------------------------------
+    def _quality_settings(self):
+        """v8.7 options of the Floors · zones · units check section (run settings)."""
+        if QQ is None:
+            return dict(floors_on=False, floor_rules=[], zone_pats=[], zones_file="", units_check="Off")
+        return dict(floors_on=bool(self.v_floors_on.get()), floor_rules=QQ.parse_floor_rules(self.v_floor_rules.get()),
+                    zone_pats=QQ.pats(self.v_zone_layers.get()), zones_file=self.v_zones_file.get().strip(),
+                    units_check=self.v_units_check.get())
+
+    def _run_columns(self, q):
+        """Data Extraction columns of the run: the picked ones + Floor / Discipline / Zone when they are on."""
+        want = set(self.sel_cols)
+        if q.get("floors_on"):
+            want |= {"floor", "discipline"}
+        if q.get("zone_pats") or q.get("zones_file"):
+            want.add("zone")
+        return [k for k in COL_KEYS if k in want]
+
     def _settings(self):
+        q = self._quality_settings()
         types = set()
         for k, v in self.v_types.items():
             if v.get():
@@ -13341,8 +15659,8 @@ class App(tk.Tk):
                         close_coincident=self.v_coinc.get(), spaces=self.v_spaces.get(), min_area=0.0,
                         rules=[], combine="AND", mode="Include", quick_select=False,
                         sheets=[k for k, v in self.v_sheets.items() if v.get()],
-                        columns=[k for k in COL_KEYS if k in self.sel_cols],
-                        combine_rows=self.v_combrows.get(), csv=self.v_csv.get())
+                        columns=self._run_columns(q),
+                        combine_rows=self.v_combrows.get(), csv=self.v_csv.get(), **q)
         return dict(root=self._src_root(), recurse=self.v_recurse.get(), include_dxf=self.v_dxf.get(),
                     engine=self.v_engine.get(), exe=self.v_exe.get().strip(), units=self.v_units.get(),
                     fallback=self.v_fallback.get(), tol_mm=tol, types=types, explode=self.v_explode.get(),
@@ -13351,8 +15669,8 @@ class App(tk.Tk):
                     spaces=self.v_spaces.get(), min_area=mina, rules=list(self.rules),
                     combine=self.v_combine.get(), mode=self.v_mode.get(), quick_select=True,
                     sheets=[k for k, v in self.v_sheets.items() if v.get()],
-                    columns=[k for k in COL_KEYS if k in self.sel_cols],
-                    combine_rows=self.v_combrows.get(), csv=self.v_csv.get())
+                    columns=self._run_columns(q),
+                    combine_rows=self.v_combrows.get(), csv=self.v_csv.get(), **q)
 
     def _start(self):
         if self.running or self.prop_scanning:
@@ -13380,6 +15698,18 @@ class App(tk.Tk):
                 return
             s = self._settings()
             conv = Converter(s["engine"], s["exe"], self.v_timeout.get(), cache_dir=self._cache())
+        zf_ = s.get("zones_file") or ""
+        if zf_:
+            if not os.path.isfile(zf_):
+                messagebox.showerror(APP_NAME, "The zones drawing was not found:\n%s\n\nPick it again in "
+                                               "Floors · zones · units check, or clear the box." % zf_)
+                return
+            if zf_.lower().endswith(".dwg") and conv is None:
+                if not self._ensure_engine():
+                    self._open_engine_setup(then=self._start)
+                    return
+                s = self._settings()
+                conv = Converter(s["engine"], s["exe"], self.v_timeout.get(), cache_dir=self._cache())
         out_dir = self.v_outdir.get().strip() or s["root"] or os.path.dirname(self.files[run_idx[0]])
         if not os.path.isdir(out_dir):
             messagebox.showerror(APP_NAME, "Output folder does not exist:\n%s" % out_dir)
@@ -13420,6 +15750,10 @@ class App(tk.Tk):
         infos = [None] * len(files)
         records = []
         root = s["root"]
+        t_start = self._f_t0 = {}
+        self._fstage = {}
+        if conv is not None:
+            conv.stop = self.stop_event          # Stop ends a running DWG conversion at once
 
         def run_pool(make_pool, indices, use_proc):
             todo = list(indices)
@@ -13431,9 +15765,11 @@ class App(tk.Tk):
                         i = todo.pop(0)
                         if use_proc:
                             fut = ex.submit(process_file, files[i], root, s, conv)
-                        else:
-                            fut = ex.submit(process_file, files[i], root, s, conv, self.stop_event)
+                        else:                    # threads: live stage / object count for the file
+                            fut = ex.submit(process_file, files[i], root, s, conv, self.stop_event, None,
+                                            lambda st, a, b, i=i: self._fprog(i, st, a, b))
                         pending[fut] = i
+                        t_start[i] = time.time()
                         self.q.put(("start", i, None))
                         return True
                     return False
@@ -13442,7 +15778,11 @@ class App(tk.Tk):
                     if not submit_next():
                         break
                 while pending:
-                    done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+                    done, _ = wait(list(pending), timeout=1.0, return_when=FIRST_COMPLETED)
+                    if not done:                 # heartbeat: elapsed time of the drawings still running
+                        for i in pending.values():
+                            self.q.put(("beat", i, time.time() - t_start.get(i, time.time())))
+                        continue
                     for fut in done:
                         i = pending.pop(fut)
                         try:
@@ -13458,6 +15798,19 @@ class App(tk.Tk):
                         submit_next()
             return broken + todo if broken else []
 
+        if s.get("zones_file"):
+            try:
+                self.q.put(("status", None, "Reading the zones drawing %s…" % os.path.basename(s["zones_file"])))
+                s["zones_ext"], note = load_zones_file(s["zones_file"], s, conv)
+                s["zones_file_name"] = os.path.basename(s["zones_file"])
+                self.q.put(("status", None, "Zones drawing: " + note))
+                if not s["zones_ext"]:
+                    self.q.put(("call_ui", None, lambda: self._log(
+                        "⚠ No closed outline on the zone layers of the zones drawing - objects get no zone.", "warn")))
+            except Exception as ex:
+                s["zones_ext"] = []
+                msg = "⚠ Zones drawing not read (%s: %s) - objects get no zone" % (type(ex).__name__, ex)
+                self.q.put(("call_ui", None, lambda: self._log(msg, "warn")))
         try:
             idx = list(run_idx)
             if conv is not None and conv.engine == ENGINES[0]:
@@ -13489,6 +15842,9 @@ class App(tk.Tk):
                 if infos[i] is None:
                     infos[i] = blank_info(files[i], root, "Stopped", "Not processed (stopped)")
                     self.q.put(("done", i, infos[i]))
+            if self.stop_event.is_set() and not any(infos[i] and infos[i]["status"] == "OK" for i in run_idx):
+                self.q.put(("stopped_empty", None, None))   # stopped before any drawing finished: no Excel
+                return
             self.q.put(("status", None, "Writing Excel workbook (%d rows)…" % len(records)))
             records.sort(key=lambda r: (str(r[0]).lower(), str(r[1]).lower(), str(r[3]).lower()))
             write_workbook(out, root, [infos[i] for i in run_idx], records, s, started)
@@ -13497,6 +15853,69 @@ class App(tk.Tk):
             self.q.put(("export_error", None, "%s\n%s" % (e, traceback.format_exc()[-800:])))
         finally:
             self.q.put(("cachesize", None, cache_size(self.cache_dir or CACHE_DIR)))
+
+    # ----- live per-drawing progress (stage · objects · elapsed) -----------------------
+    FSTAGE = {"open": "Converting DWG → DXF", "read": "Reading the drawing", "measure": "Measuring"}
+
+    def _fprog(self, i, stage, done, total):
+        """Worker thread: report a stage / object count (at most ~3 times a second per drawing)."""
+        now = time.time()
+        last = self._fstage.get(i)
+        if last and last[0] == stage and now - last[3] < 0.33:
+            return
+        self._fstage[i] = (stage, done, total, now)
+        self.q.put(("fprog", i, (stage, done, total)))
+
+    def _fstage_text(self, i, el=None):
+        stage, done, total, _t = self._fstage.get(i, ("open", 0, 0, 0))
+        dwg = i < len(self.files) and self.files[i].lower().endswith(".dwg")
+        txt = self.FSTAGE["read"] if stage == "open" and not dwg else self.FSTAGE.get(stage, stage)
+        if stage == "measure" and total:
+            txt += "  %s / ~%s objects" % (format(done, ","), format(total, ","))
+        if el is not None:
+            txt += "  ·  %d:%02d" % (int(el) // 60, int(el) % 60)
+        return txt
+
+    def _show_fprog(self, i, stage, done, total):
+        self._fstage_ui(i)
+        n = self.run_total or len(self.files)
+        if stage == "measure" and total:              # the bar and the % move inside the drawing too
+            frac = min(0.99, done / float(total))
+            pct = 100.0 * (self.done_count + frac) / max(1, n)
+            self._pb_set(pct, "%d / %d  ·  %.0f%%" % (self.done_count, n, pct))
+
+    def _show_beat(self, i, el):
+        self._fstage_ui(i, el)
+
+    def _fstage_ui(self, i, el=None):
+        if not self.running:
+            return
+        if el is None and i in getattr(self, "_f_t0", {}):
+            el = time.time() - self._f_t0[i]
+        txt = self._fstage_text(i, el)
+        name = os.path.basename(self.files[i]) if i < len(self.files) else ""
+        iid, _ = self.file_iids.get(i, (None, None))
+        if iid:
+            try:
+                self.tree.set(iid, "status", txt[:40])
+            except tk.TclError:
+                pass
+        try:
+            mb = os.path.getsize(self.files[i]) / 1048576.0
+        except OSError:
+            mb = 0
+        big = "  (%.0f MB - large drawings take a few minutes)" % mb if mb >= 15 else ""
+        self._status("%s  -  %s%s" % (name, txt, big))
+
+    def _on_stopped_empty(self):
+        self.running = False
+        self.btn_run.configure(state="normal")
+        self.btn_scan.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        el = self._hms(time.time() - self.t_start)
+        self._log("■ Stopped after %s before any drawing finished - no Excel written" % el, "warn")
+        self._status("Stopped - nothing was extracted, no Excel written")
+        self._pb_set(0, "0 / %d  ·  0%%" % (self.run_total or 0))
 
     def _stop(self):
         if getattr(self, "_cad_active", False) and not self.running:
@@ -13509,7 +15928,8 @@ class App(tk.Tk):
             self.stop_event.set()
             self.btn_stop.configure(state="disabled")
             self._status("Stopping… finishing active drawings and exporting partial results")
-            self._log("Stop requested - partial results will be exported", "warn")
+            self._log("Stop requested - drawings already finished are exported; if none finished, no Excel is "
+                      "written", "warn")
 
     # ----- queue polling ----------------------------------------------------
     def _poll(self):
@@ -13662,6 +16082,12 @@ class App(tk.Tk):
                     self._on_props(i, payload)
                 elif kind == "props_done":
                     self._on_props_done(payload)
+                elif kind == "fprog":
+                    self._show_fprog(i, *payload)
+                elif kind == "beat":
+                    self._show_beat(i, payload)
+                elif kind == "stopped_empty":
+                    self._on_stopped_empty()
                 elif kind == "exported":
                     self._on_finished(payload)
                 elif kind == "export_error":
@@ -13691,7 +16117,8 @@ class App(tk.Tk):
         length = info["perimeter"] + info["open_length"]
         if iid:
             self.tree.item(iid, tags=(st,))
-            self.tree.item(iid, values=(st, info["units"] if st == "OK" else "", "{:,}".format(info["entities"]),
+            ulbl = info["units"] + {"Fixed": "  ⚠ fixed", "Suspect": "  ⚠ check"}.get(info.get("units_check"), "")
+            self.tree.item(iid, values=(st, ulbl if st == "OK" else "", "{:,}".format(info["entities"]),
                                         fmt_num(info["area"]), fmt_num(length), "%.1f" % info["seconds"]))
         for a in ancestors:
             agg = self.folder_agg[a]
@@ -13729,6 +16156,14 @@ class App(tk.Tk):
             self._log("✓ %s  -  %d objects, %s m², %s m%s%s  (%s · %s)" % (
                 os.path.join(info["subfolder"], info["name"]), info["entities"], fmt_num(info["area"]),
                 fmt_num(length), extra, filt, info["units"], tm), "ok" if not info["skipped"] else "warn")
+            if info.get("units_check") in ("Fixed", "Suspect"):
+                self._log("   ⚠ Units %s: %s" % ("fixed" if info["units_check"] == "Fixed" else "to check",
+                                                   info.get("units_note", "")), "warn")
+            if info.get("floor") or info.get("zones"):
+                self._log("   Floor %s (%s)  ·  %s  ·  %s" % (
+                    info.get("floor") or "-", (info.get("floor_source") or "-").lower(), info.get("discipline") or "-",
+                    ("%d zone(s) - %s" % (info["zones"], info.get("zone_source", ""))) if info.get("zones")
+                    else "no zones"), "info")
             inv = info.get("inventory") or {}
             d3 = {}
             xr = []
@@ -14063,125 +16498,171 @@ class App(tk.Tk):
         self.tools_nb, self.cad_nb = tn, tc
         self.tool_tables = {}
 
-        # ---- Rooms & FF&E
-        L, T, I = self._tool_page(tn, "  🏠 Rooms & FF&E  ", "Room schedule & FF&E per room",
-                                  "Every closed boundary on the room layers + the room name text inside it → area, "
-                                  "perimeter, skirting (minus doors), wall area, ceiling. Blocks inside each room are "
-                                  "counted (by block name or attribute) into a room × item matrix.")
-        self.tool_tables["rooms"] = (T, I)
-        self._trow(L, 2, "Boundary layers", ttk.Entry(L, textvariable=self.v_rb_layers),
-                   hint="wildcards, comma separated - e.g. A-AREA*, *ROOM*")
-        kf = ttk.Frame(L, style="Card.TFrame")
-        kf.grid(row=4, column=0, columnspan=3, sticky="w")
-        ttk.Label(kf, text="Boundaries", style="Card.TLabel").pack(side="left", padx=(0, 10))
-        for txt, var in (("Polylines", self.v_rb_poly), ("Regions", self.v_rb_region), ("Hatches", self.v_rb_hatch)):
-            ttk.Checkbutton(kf, text=txt, variable=var, style="Card.TCheckbutton").pack(side="left", padx=(0, 6))
-        self._trow(L, 5, "Room name layers", ttk.Entry(L, textvariable=self.v_rn_layers))
-        self._trow(L, 6, "Room no. layers", ttk.Entry(L, textvariable=self.v_rno_layers),
-                   hint="optional - texts on these layers go to the Room No. column")
-        hf = ttk.Frame(L, style="Card.TFrame")
-        hf.grid(row=8, column=0, columnspan=3, sticky="w", pady=3)
-        for txt, var in (("Wall h", self.v_rh), ("Door w", self.v_rdw), ("Door h", self.v_rdh)):
-            ttk.Label(hf, text=txt, style="Card.TLabel").pack(side="left")
-            ttk.Spinbox(hf, from_=0, to=100, increment=0.1, textvariable=var, width=4).pack(side="left", padx=(3, 8))
-        ttk.Label(hf, text="m", style="CardMuted.TLabel").pack(side="left")
-        self._trow(L, 9, "Door blocks", ttk.Entry(L, textvariable=self.v_rdoor),
-                   hint="doors on a room edge are deducted from skirting & wall area")
-        ttk.Checkbutton(L, text="Count blocks inside each room (FF&E)", variable=self.v_rffe,
-                        style="Card.TCheckbutton").grid(row=11, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        self._trow(L, 12, "Blocks", ttk.Entry(L, textvariable=self.v_rblocks))
-        self._trow(L, 13, "Exclude", ttk.Entry(L, textvariable=self.v_rexcl))
-        self._trow(L, 14, "Item from attribute", ttk.Entry(L, textvariable=self.v_rattr),
-                   hint="tag name, e.g. CODE - blank = use the block name")
-        self.btn_rooms = ttk.Button(L, text="▶  Build room schedule", style="Accent.TButton", command=self._run_rooms)
-        self.btn_rooms.grid(row=16, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        # ---- 2D Takeoff: ONE page  ①  layers  ›  ②  accuracy  ›  ③  room polylines  ›  ④  floor / ceiling / walls
+        L, T, I = self._tool_page(tn, "  📐 2D Takeoff  ", "Rooms · floor · ceiling · walls",
+                                  "Room polylines from the layers you tick (room name = Material), then the floor, "
+                                  "ceiling or wall quantities with your heights.")
+        for k_ in ("rooms", "floorpoly", "qs_pp", "text"):
+            self.tool_tables[k_] = (T, I)
+        bold = self.theme.font(10, "bold")
 
-        # ---- Walls & rooms: plaster / paint + floor / ceiling in ONE tab (choose inside)
-        L, T, I = self._tool_page(tn, "  🧱 Plaster · Paint · Floor · Ceiling  ", "Walls & rooms takeoff",
-                                  "One place for wall finishes (plaster & paint) and room finishes (floor & "
-                                  "ceiling). Choose what you take off below.")
-        self.tool_tables["floorpoly"] = (T, I)
-        self.tool_tables["qs_pp"] = (T, I)
-        ttk.Label(L, text="What do you want to take off?", style="Card.TLabel",
-                  font=self.theme.font(10, "bold")).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 2))
-        modes = (("rooms", "🏠  Floor & ceiling  -  rooms with preview",
-                  "Rooms are closed from the wall + column layers. You check them on a plan, fix any closing line, "
-                  "drop rooms you do not need, read the room names from the drawing, then draw / export."),
-                 ("walls", "🧱  Plaster & paint  -  wall faces",
-                  "Walls drawn as two parallel lines are detected; plaster & paint per face (gross / deductions / "
-                  "net) with review, approval and an audit trail. You preview and choose what gets drawn."),
-                 ("batch", "⚡  Floor & ceiling  -  quick batch (no preview)",
-                  "Runs on every ticked drawing with the same room rules and the line edits you saved in the "
-                  "preview, draws the polylines and saves an Excel schedule."))
-        for k, (val, txt, _d) in enumerate(modes):
-            ttk.Radiobutton(L, text=txt, value=val, variable=self.v_wr_mode, style="Card.TRadiobutton",
-                            command=self._wr_mode).grid(row=3 + k, column=0, columnspan=3, sticky="w", pady=1)
-        self._wr_desc = ttk.Label(L, text="", style="CardMuted.TLabel", wraplength=360, justify="left")
-        self._wr_desc.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 4))
-        self._wr_modes = {v: d for v, _t, d in modes}
+        def step(row, title, sub=""):
+            ttk.Label(L, text=title, style="Card.TLabel", font=bold).grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=(12, 1))
+            if sub:
+                ttk.Label(L, text=sub, style="CardMuted.TLabel", wraplength=360, justify="left").grid(
+                    row=row + 1, column=0, columnspan=3, sticky="w", pady=(0, 4))
 
-        # panel A: open the takeoff window (rooms / walls)
-        pa = ttk.Frame(L, style="Card.TFrame")
-        pa.grid(row=7, column=0, columnspan=3, sticky="ew")
-        pa.columnconfigure(0, weight=1)
-        self._qs_pp_status = ttk.Label(pa, text=self._qs_pp_status_text(), style="CardMuted.TLabel",
-                                       wraplength=360, justify="left")
-        self._qs_pp_status.grid(row=0, column=0, sticky="w", pady=(2, 6))
-        self._wr_open_btn = ttk.Button(pa, text="▶  Open", style="Accent.TButton",
-                                       command=lambda: self._run_qs_pp(self.v_wr_mode.get()))
-        self._wr_open_btn.grid(row=1, column=0, sticky="ew")
-        ttk.Button(pa, text="📁  Open tool folder", command=lambda: self._qs_pp_open("")).grid(
-            row=2, column=0, sticky="ew", pady=(6, 0))
-        ttk.Button(pa, text="📄  Open last Excel output", command=lambda: self._qs_pp_open("output")).grid(
-            row=3, column=0, sticky="ew", pady=(6, 0))
+        # ① layers - every layer of the drawing is listed; auto-detect only pre-ticks
+        step(2, "①  Boundary layers  (walls + columns)",
+             "List ALL layers of the first ticked drawing, then tick the wall and column layers. "
+             "The number is the line pieces on the layer (block contents included).")
+        lf = ttk.Frame(L, style="Card.TFrame")
+        lf.grid(row=4, column=0, columnspan=3, sticky="ew")
+        lf.columnconfigure(1, weight=1)
+        self.btn_fp_layers = ttk.Button(lf, text="📋  List all layers", command=self._fp_list_layers)
+        self.btn_fp_layers.grid(row=0, column=0, columnspan=3, sticky="ew")
+        self.v_fp_lflt = tk.StringVar()
+        self.v_fp_lflt.trace_add("write", lambda *_: self._fp_fill_layers(keep=True))
+        ttk.Label(lf, text="Filter", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=(6, 2))
+        ttk.Entry(lf, textvariable=self.v_fp_lflt).grid(row=1, column=1, columnspan=2, sticky="ew", pady=(6, 2),
+                                                       padx=(6, 0))
+        lbx = ttk.Frame(lf, style="Card.TFrame")
+        lbx.grid(row=2, column=0, columnspan=3, sticky="ew")
+        lbx.columnconfigure(0, weight=1)
+        self.lb_fp = tk.Listbox(lbx, selectmode="multiple", exportselection=False, height=11, activestyle="none",
+                                relief="flat", bd=0)
+        lsb = ttk.Scrollbar(lbx, command=self.lb_fp.yview)
+        self.lb_fp.configure(yscrollcommand=lsb.set)
+        self.lb_fp.grid(row=0, column=0, sticky="ew")
+        lsb.grid(row=0, column=1, sticky="ns")
+        self.lb_fp.bind("<<ListboxSelect>>", lambda e: self._fp_layers_changed())
 
-        # panel B: quick batch floor / ceiling polylines on the ticked drawings
-        pb = ttk.Frame(L, style="Card.TFrame")
-        pb.grid(row=7, column=0, columnspan=3, sticky="ew")
-        pb.columnconfigure(1, weight=1)
-        self._trow(pb, 0, "Wall / column layers", ttk.Entry(pb, textvariable=self.v_fp_walls),
-                   hint="wildcards, comma separated - e.g. A-WALL*, *COL*")
-        self._trow(pb, 2, "Max opening (m)", ttk.Spinbox(pb, from_=0.3, to=6, increment=0.1,
-                                                          textvariable=self.v_fp_gap, width=6),
-                   hint="doors / windows between wall ends up to this width are closed")
-        af = ttk.Frame(pb, style="Card.TFrame")
-        af.grid(row=4, column=0, columnspan=3, sticky="w", pady=3)
-        for txt, var in (("Min area", self.v_fp_min), ("Max area", self.v_fp_max)):
-            ttk.Label(af, text=txt, style="Card.TLabel").pack(side="left")
-            ttk.Spinbox(af, from_=0, to=100000, increment=1, textvariable=var, width=6).pack(side="left", padx=(3, 8))
-        ttk.Label(af, text="m²", style="CardMuted.TLabel").pack(side="left")
-        self._trow(pb, 5, "Room name layers", ttk.Entry(pb, textvariable=self.v_fp_names),
-                   hint="texts / room-tag attributes inside each room give its name (* = all layers)")
-        ttk.Checkbutton(pb, text="Replace polylines already on the target layer", variable=self.v_fp_replace,
-                        style="Card.TCheckbutton").grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(pb, text="Save the drawing after drawing (DWG)", variable=self.v_fp_save,
-                        style="Card.TCheckbutton").grid(row=8, column=0, columnspan=3, sticky="w")
-        self.btn_fp = ttk.Button(pb, text="▶  Detect rooms & draw polylines", style="Accent.TButton",
+        def _paint_lb(c):
+            self.lb_fp.configure(bg=c["entry"], fg=c["fg"], selectbackground=c["accent"],
+                                 selectforeground=c["on_accent"], highlightthickness=1,
+                                 highlightbackground=c["border"], highlightcolor=c["accent"], font=self.theme.font(9))
+        self.theme.listeners.append(_paint_lb)
+        _paint_lb(self.theme.c)
+        lbb = ttk.Frame(lf, style="Card.TFrame")
+        lbb.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        for txt, cmd in (("✨ Auto-detect", self._fp_auto_layers), ("All shown", lambda: self._fp_tick_shown(True)),
+                         ("None", lambda: self._fp_tick_shown(False))):
+            ttk.Button(lbb, text=txt, command=cmd).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        self.lbl_fp_lay = ttk.Label(lf, text="Not listed yet - tick a drawing and press 📋 List all layers.",
+                                    style="CardMuted.TLabel", wraplength=360, justify="left")
+        self.lbl_fp_lay.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self._fp_inv = None
+        self._trow(L, 5, "Layers used", ttk.Entry(L, textvariable=self.v_fp_walls),
+                   hint="filled from the ticks above - wildcards also work, e.g. A-WALL*, *COL*")
+        self._trow(L, 7, "Room name layers", ttk.Entry(L, textvariable=self.v_fp_names),
+                   hint="texts / room tags inside each room give its name → polyline Material (* = all)")
+
+        # ② accuracy
+        step(9, "②  Drawing accuracy",
+             "Tolerances are real sizes - converted with the drawing units ($INSUNITS) shown above.")
+        acc = ttk.Frame(L, style="Card.TFrame")
+        acc.grid(row=11, column=0, columnspan=3, sticky="ew")
+        for r_, (txt, var, unit, lo, hi, inc, tip) in enumerate((
+                ("Line tolerance", self.v_fp_tol, "mm", 0.1, 50, 0.5,
+                 "ends closer than this touch · areas are exact to 1/50 of it"),
+                ("Close drafting gaps ≤", self.v_fp_snap, "mm", 0, 500, 5, "lines that stop just short of a wall"),
+                ("Opening (door / window) ≤", self.v_fp_gap, "m", 0.3, 6, 0.1, "wall ends facing each other"),
+                ("Door beside a wall ≤", self.v_fp_side, "m", 0, 3, 0.1, "wall end extended to the next wall"),
+                ("Ignore rooms smaller than", self.v_fp_min, "m²", 0, 1000, 0.5, "shafts, ducts"),
+                ("Ignore rooms larger than", self.v_fp_max, "m²", 1, 100000, 10, "the outside / whole floor"))):
+            ttk.Label(acc, text=txt, style="Card.TLabel").grid(row=r_, column=0, sticky="w", pady=1)
+            sp = ttk.Spinbox(acc, from_=lo, to=hi, increment=inc, textvariable=var, width=7)
+            sp.grid(row=r_, column=1, sticky="w", padx=(6, 4), pady=1)
+            ttk.Label(acc, text=unit, style="CardMuted.TLabel").grid(row=r_, column=2, sticky="w")
+            sp.bind("<Enter>", lambda e, t=tip: self.lbl_fp_acc.configure(text=t))
+
+        self.lbl_fp_acc = ttk.Label(acc, text="hover a value for its meaning", style="CardMuted.TLabel",
+                                    wraplength=330, justify="left")
+        self.lbl_fp_acc.grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+        # ③ polylines + ④ quantities
+        step(12, "③  Room polylines  ›  ④  quantities",
+             "You choose Floor / Ceiling / Walls and the heights, then the layer and style. Every room is "
+             "drawn as a closed polyline, its name goes to the Material, its number to the Thickness.")
+        ttk.Checkbutton(L, text="Replace polylines already on the target layer", variable=self.v_fp_replace,
+                        style="Card.TCheckbutton").grid(row=14, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(L, text="Save the drawing after drawing (DWG)", variable=self.v_fp_save,
+                        style="Card.TCheckbutton").grid(row=15, column=0, columnspan=3, sticky="w")
+        self.btn_fp = ttk.Button(L, text="▶  Generate room polylines & quantities", style="Accent.TButton",
                                  command=self._run_floorpoly)
-        self.btn_fp.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        self._wr_panels = {"open": pa, "batch": pb}
-        self._wr_mode()
+        self.btn_fp.grid(row=16, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        ttk.Button(L, text="🔍  Check rooms on a plan first (preview window)",
+                   command=lambda: self._run_qs_pp("rooms")).grid(row=17, column=0, columnspan=3, sticky="ew",
+                                                                   pady=(4, 0))
+        ttk.Button(L, text="🧱  Wall faces takeoff (double-line walls, review)",
+                   command=lambda: self._run_qs_pp("walls")).grid(row=18, column=0, columnspan=3, sticky="ew",
+                                                                   pady=(4, 0))
 
-        # ---- Text sum & count
-        L, T, I = self._tool_page(tn, "  🔢 Text Sum & Count  ", "Sum numbers in texts · count texts",
-                                  "Texts on the chosen layers whose content matches the filter: count each distinct "
-                                  "text (D1, W2, room tags…) and add up the first number written in each text "
-                                  "(L=3.25 m, 12.50 m², 1,250…).")
-        self.tool_tables["text"] = (T, I)
-        self._trow(L, 2, "Text layers", ttk.Entry(L, textvariable=self.v_tlayers))
-        self._trow(L, 3, "Content filter", ttk.Entry(L, textvariable=self.v_tcontent),
-                   hint="wildcards - e.g. D*,W*  ·  L=*  ·  *m2*  ·  * = all texts")
-        ttk.Checkbutton(L, text="Ignore upper / lower case", variable=self.v_ticase,
-                        style="Card.TCheckbutton").grid(row=5, column=0, columnspan=3, sticky="w")
-        self._trow(L, 6, "Multiply sum by", ttk.Spinbox(L, from_=0, to=1e6, increment=0.001,
-                                                        textvariable=self.v_tmult),
-                   hint="e.g. 0.001 when the texts are in mm and you want m")
-        vcb = ttk.Combobox(L, textvariable=self.v_tview, state="readonly",
-                           values=["Count by text", "Sum by layer", "Detail"])
-        vcb.bind("<<ComboboxSelected>>", lambda e: self._show_text_view())
-        self._trow(L, 8, "Show", vcb)
-        self.btn_text = ttk.Button(L, text="▶  Sum & count texts", style="Accent.TButton", command=self._run_text)
-        self.btn_text.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        # more tools - folded
+        def fold(row, title, build):
+            hdr = ttk.Button(L, text="▸  " + title, style="Toolbutton")
+            hdr.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+            body = ttk.Frame(L, style="Card.TFrame")
+            body.grid(row=row + 1, column=0, columnspan=3, sticky="ew")
+            body.columnconfigure(1, weight=1)
+            build(body)
+            body.grid_remove()
+
+            def toggle():
+                if body.winfo_ismapped():
+                    body.grid_remove()
+                    hdr.configure(text="▸  " + title)
+                else:
+                    body.grid()
+                    hdr.configure(text="▾  " + title)
+            hdr.configure(command=toggle)
+
+        def ffe(B):
+            self._trow(B, 0, "Boundary layers", ttk.Entry(B, textvariable=self.v_rb_layers),
+                       hint="rooms already drawn as closed polylines / regions - e.g. QTY-FLOOR, *ROOM*")
+            kf = ttk.Frame(B, style="Card.TFrame")
+            kf.grid(row=2, column=0, columnspan=3, sticky="w")
+            for txt, var in (("Polylines", self.v_rb_poly), ("Regions", self.v_rb_region),
+                             ("Hatches", self.v_rb_hatch)):
+                ttk.Checkbutton(kf, text=txt, variable=var, style="Card.TCheckbutton").pack(side="left", padx=(0, 6))
+            self._trow(B, 3, "Room name layers", ttk.Entry(B, textvariable=self.v_rn_layers))
+            self._trow(B, 4, "Room no. layers", ttk.Entry(B, textvariable=self.v_rno_layers))
+            hf = ttk.Frame(B, style="Card.TFrame")
+            hf.grid(row=5, column=0, columnspan=3, sticky="w", pady=3)
+            for txt, var in (("Wall h", self.v_rh), ("Door w", self.v_rdw), ("Door h", self.v_rdh)):
+                ttk.Label(hf, text=txt, style="Card.TLabel").pack(side="left")
+                ttk.Spinbox(hf, from_=0, to=100, increment=0.1, textvariable=var, width=4).pack(side="left",
+                                                                                              padx=(3, 8))
+            self._trow(B, 6, "Door blocks", ttk.Entry(B, textvariable=self.v_rdoor))
+            ttk.Checkbutton(B, text="Count blocks inside each room (FF&E)", variable=self.v_rffe,
+                            style="Card.TCheckbutton").grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            self._trow(B, 8, "Blocks", ttk.Entry(B, textvariable=self.v_rblocks))
+            self._trow(B, 9, "Exclude", ttk.Entry(B, textvariable=self.v_rexcl))
+            self._trow(B, 10, "Item from attribute", ttk.Entry(B, textvariable=self.v_rattr),
+                       hint="tag name, e.g. CODE - blank = use the block name")
+            self.btn_rooms = ttk.Button(B, text="▶  Build room schedule", style="Accent.TButton",
+                                        command=self._run_rooms)
+            self.btn_rooms.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+
+        def texts(B):
+            self._trow(B, 0, "Text layers", ttk.Entry(B, textvariable=self.v_tlayers))
+            self._trow(B, 1, "Content filter", ttk.Entry(B, textvariable=self.v_tcontent),
+                       hint="wildcards - e.g. D*,W*  ·  L=*  ·  *m2*  ·  * = all texts")
+            ttk.Checkbutton(B, text="Ignore upper / lower case", variable=self.v_ticase,
+                            style="Card.TCheckbutton").grid(row=3, column=0, columnspan=3, sticky="w")
+            self._trow(B, 4, "Multiply sum by", ttk.Spinbox(B, from_=0, to=1e6, increment=0.001,
+                                                            textvariable=self.v_tmult),
+                       hint="e.g. 0.001 when the texts are in mm and you want m")
+            vcb = ttk.Combobox(B, textvariable=self.v_tview, state="readonly",
+                               values=["Count by text", "Sum by layer", "Detail"])
+            vcb.bind("<<ComboboxSelected>>", lambda e: self._show_text_view())
+            self._trow(B, 6, "Show", vcb)
+            self.btn_text = ttk.Button(B, text="▶  Sum & count texts", style="Accent.TButton", command=self._run_text)
+            self.btn_text.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+
+        fold(20, "Room schedule & FF&E  (rooms already drawn)", ffe)
+        fold(22, "Text sum & count", texts)
 
         # ---- Labels
         L, T, I = self._tool_page(tc, "  🏷 Labels  ", "Element labels",
@@ -14396,6 +16877,7 @@ class App(tk.Tk):
         self.rn_last = {}
         self.rn_names_cache = {}
         self._rn_refresh(save=False)
+        self._build_strip_page(tn)          # v8.9: 2D Takeoff › 〰 Strip Take-off
 
     # ----- rooms & text runs -------------------------------------------------
     def _run_rooms(self):
@@ -14484,9 +16966,18 @@ class App(tk.Tk):
         nf.grid(row=4, column=0, columnspan=3, sticky="w", pady=(2, 0))
         ttk.Checkbutton(nf, text="Room number → polyline Thickness   start at", variable=v_num).pack(side="left")
         ttk.Spinbox(nf, from_=0, to=999999, textvariable=v_start, width=7).pack(side="left", padx=(4, 0))
+        v_ntxt = tk.BooleanVar(value=self.v_fp_ntxt.get())
+        v_tmm = tk.StringVar(value=self.v_fp_text_mm.get())
+        tf = ttk.Frame(frm)
+        tf.grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(tf, text="Print the number as text inside each room   height (mm)", variable=v_ntxt).pack(
+            side="left")
+        ttk.Combobox(tf, textvariable=v_tmm, values=["100", "150", "200", "250", "300", "400", "500"],
+                     width=6).pack(side="left", padx=(4, 0))
         ttk.Label(frm, text="Numbered top → bottom, left → right in each drawing. AutoCAD DATAEXTRACTION lists the "
-                            "number in its 'Thickness' column; the Excel register shows the same number.",
-                  style="Sub.TLabel", wraplength=420, justify="left").grid(row=5, column=0, columnspan=3, sticky="w")
+                            "number in its 'Thickness' column; the text shows the same number on the plan and the "
+                            "Excel register lists it too.",
+                  style="Sub.TLabel", wraplength=420, justify="left").grid(row=6, column=0, columnspan=3, sticky="w")
 
         def ok():
             name = v_layer.get().strip()
@@ -14505,11 +16996,18 @@ class App(tk.Tk):
             except ValueError:
                 messagebox.showwarning(APP_NAME, "The start number must be a whole number.", parent=dlg)
                 return
+            try:
+                tmm = float(v_tmm.get() or 0)
+                if v_num.get() and v_ntxt.get() and tmm <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning(APP_NAME, "The text height must be a number of mm above 0.", parent=dlg)
+                return
             res.update(layer=name, lw="%g" % lw, color=v_col.get(), material=v_mat.get(), number=v_num.get(),
-                       start=start)
+                       start=start, ntxt=v_ntxt.get(), tmm=tmm)
             dlg.destroy()
         bf = ttk.Frame(frm)
-        bf.grid(row=6, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        bf.grid(row=7, column=0, columnspan=3, sticky="e", pady=(12, 0))
         ttk.Button(bf, text="Run", command=ok).pack(side="left", padx=4)
         ttk.Button(bf, text="Cancel", command=dlg.destroy).pack(side="left")
         dlg.bind("<Return>", lambda _e: ok())
@@ -14524,20 +17022,212 @@ class App(tk.Tk):
         self.v_fp_material.set(res["material"])
         self.v_fp_number.set(res["number"])
         self.v_fp_start.set(str(res["start"]))
-        return res["layer"], res["lw"], res["color"], res["material"], (res["start"] if res["number"] else None)
+        self.v_fp_ntxt.set(res["ntxt"])
+        self.v_fp_text_mm.set("%g" % res["tmm"])
+        return (res["layer"], res["lw"], res["color"], res["material"], (res["start"] if res["number"] else None),
+                res["tmm"] if (res["number"] and res["ntxt"]) else 0.0)
 
-    def _wr_mode(self):
-        m = self.v_wr_mode.get()
-        self._wr_desc.configure(text=self._wr_modes.get(m, ""))
-        show = "batch" if m == "batch" else "open"
-        for k, f in self._wr_panels.items():
-            if k == show:
-                f.grid()
-            else:
-                f.grid_remove()
-        if m != "batch":
-            self._wr_open_btn.configure(text="▶  Open floor & ceiling takeoff" if m == "rooms"
-                                        else "▶  Open plaster & paint takeoff")
+    # ----- 2D Takeoff: layer list ----------------------------------------------
+    def _fp_list_layers(self):
+        """Read every layer of the first ticked drawing on a worker thread (same reader as the room engine)."""
+        prep = self._region_tool_prep("List layers", read_only=True)
+        if not prep:
+            return
+        files, s, conv, _acad, _out = prep
+        path = files[0]
+        eng = qs_room_engine(self._qs_pp_dir())
+        self.btn_fp_layers.configure(state="disabled", text="📋  Reading layers…")
+        self.lbl_fp_lay.configure(text="Reading %s …" % os.path.basename(path))
+
+        def work():
+            wk = []
+            try:
+                if conv is not None:
+                    conv.batch([path], 1)
+                doc, _e = _open_doc(path, s, conv, wk)
+                inv = fp_layer_inventory(doc, path, s, eng)
+                inv["path"] = path
+                self.q.put(("call_ui", None, lambda: self._fp_layers_read(inv, None)))
+            except Exception as ex:
+                err = "%s: %s" % (type(ex).__name__, ex)
+                self.q.put(("call_ui", None, lambda: self._fp_layers_read(None, err)))
+            finally:
+                for w in wk:
+                    shutil.rmtree(w, ignore_errors=True)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fp_layers_read(self, inv, err):
+        self.btn_fp_layers.configure(state="normal", text="📋  List all layers")
+        if err:
+            self.lbl_fp_lay.configure(text="Could not read the layers: " + err)
+            self._log("✕ List layers - " + err, "err")
+            return
+        self._fp_inv = inv
+        if str(inv.get("src", "")).startswith("Geometry"):
+            self._log("⚠ Units corrected for %s: %s" % (os.path.basename(inv.get("path", "")), inv["src"][11:]), "warn")
+        cur = _pats(self.v_fp_walls.get(), default=None)
+        self._fp_chosen = {n for n in inv["counts"] if cur and _match(n, cur)}
+        if not self._fp_chosen:
+            self._fp_chosen = set(inv["pick"])
+        self._fp_fill_layers()
+        self._fp_layers_changed()
+
+    def _fp_fill_layers(self, keep=False):
+        inv = getattr(self, "_fp_inv", None)
+        if not inv:
+            return
+        if keep:
+            self._fp_sync()
+        q = self.v_fp_lflt.get().strip().upper()
+        names = sorted(inv["counts"], key=lambda n: (inv["counts"][n] == 0, n.upper()))
+        self._fp_shown = [n for n in names if q in n.upper()] if q else names
+        self.lb_fp.delete(0, "end")
+        for i, n in enumerate(self._fp_shown):
+            role = inv["roles"].get(n, "")
+            self.lb_fp.insert("end", "%s   (%s)%s" % (n, format(inv["counts"][n], ","), "   · " + role if role else ""))
+            if n in self._fp_chosen:
+                self.lb_fp.selection_set(i)
+
+    def _fp_sync(self):
+        shown = set(getattr(self, "_fp_shown", []))
+        picked = {self._fp_shown[i] for i in self.lb_fp.curselection()}
+        self._fp_chosen = (getattr(self, "_fp_chosen", set()) - shown) | picked
+
+    def _fp_layers_changed(self):
+        inv = getattr(self, "_fp_inv", None)
+        if not inv:
+            return
+        self._fp_sync()
+        ch = sorted(self._fp_chosen, key=str.upper)
+        self.v_fp_walls.set(", ".join(fp_layer_pat(n) for n in ch))
+        n = sum(inv["counts"].get(x, 0) for x in ch)
+        self.lbl_fp_lay.configure(text="%s  ·  %d layers in the drawing  ·  units: %s (%s, 1 unit = %g m)\n"
+                                       "Ticked: %d layers · %s line pieces" % (
+                                           os.path.basename(inv["path"]), len(inv["counts"]), inv["units"],
+                                           inv["src"], inv["f"], len(ch), format(n, ",")))
+
+    def _fp_auto_layers(self):
+        inv = getattr(self, "_fp_inv", None)
+        if not inv:
+            messagebox.showinfo(APP_NAME, "Press 📋 List all layers first.")
+            return
+        self._fp_chosen = set(inv["pick"])
+        if not self._fp_chosen:
+            keys = ("WALL", "COL", "PARTITION", "CORE", "STRUCT")
+            self._fp_chosen = {n for n in inv["counts"] if inv["counts"][n] and any(k in n.upper() for k in keys)}
+        self._fp_fill_layers()
+        self._fp_layers_changed()
+
+    def _fp_tick_shown(self, on):
+        if not getattr(self, "_fp_inv", None):
+            return
+        if on:
+            self.lb_fp.selection_set(0, "end")
+        else:
+            self.lb_fp.selection_clear(0, "end")
+        self._fp_layers_changed()
+
+    def _fp_takeoff_dialog(self):
+        """Ask what the rooms are measured for -> heights. Returns the quantity options or None."""
+        dlg = tk.Toplevel(self)
+        dlg.title("What is this takeoff for?")
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=16)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="What is this takeoff for?", font=self.theme.font(12, "bold")).grid(
+            row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(frm, text="Tick one or more - the heights you give are used for the quantities.",
+                  style="Sub.TLabel").grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        kinds = set(self.v_fp_kinds.get().split(","))
+        v = {k: tk.BooleanVar(value=k in kinds) for k in ("floor", "ceiling", "walls")}
+        v_ch, v_wh = tk.StringVar(value=self.v_fp_ceil_h.get()), tk.StringVar(value=self.v_fp_wall_h.get())
+        v_wc, v_dr = tk.BooleanVar(value=self.v_fp_wall_ceil.get()), tk.BooleanVar(value=self.v_fp_doors.get())
+        v_db = tk.StringVar(value=self.v_rdoor.get())
+        v_dw, v_dh = tk.StringVar(value=str(self.v_rdw.get())), tk.StringVar(value=str(self.v_rdh.get()))
+
+        def line(r, key, title, note):
+            ttk.Checkbutton(frm, text=title, variable=v[key], command=lambda: refresh()).grid(
+                row=r, column=0, columnspan=4, sticky="w", pady=(6, 0))
+            ttk.Label(frm, text=note, style="Sub.TLabel").grid(row=r + 1, column=0, columnspan=4, sticky="w",
+                                                                padx=(22, 0))
+        line(2, "floor", "🟫  Flooring", "floor area per room · skirting length (perimeter − doors)")
+        line(4, "ceiling", "⬜  Ceiling", "ceiling area per room")
+        e_ch = ttk.Spinbox(frm, from_=0, to=30, increment=0.05, textvariable=v_ch, width=7)
+        ttk.Label(frm, text="Ceiling height (m)").grid(row=6, column=0, sticky="w", padx=(22, 6))
+        e_ch.grid(row=6, column=1, sticky="w")
+        line(7, "walls", "🧱  Walls  (plaster · paint)", "perimeter × height − doors, columns inside rooms included")
+        ttk.Label(frm, text="Wall height (m)").grid(row=9, column=0, sticky="w", padx=(22, 6))
+        e_wh = ttk.Spinbox(frm, from_=0, to=30, increment=0.05, textvariable=v_wh, width=7)
+        e_wh.grid(row=9, column=1, sticky="w")
+        c_wc = ttk.Checkbutton(frm, text="= ceiling height", variable=v_wc, command=lambda: refresh())
+        c_wc.grid(row=9, column=2, columnspan=2, sticky="w", padx=(8, 0))
+        ttk.Separator(frm).grid(row=10, column=0, columnspan=4, sticky="ew", pady=8)
+        c_dr = ttk.Checkbutton(frm, text="Deduct doors (door blocks on the room outline)", variable=v_dr,
+                               command=lambda: refresh())
+        c_dr.grid(row=11, column=0, columnspan=4, sticky="w")
+        ttk.Label(frm, text="Door blocks").grid(row=12, column=0, sticky="w", padx=(22, 6))
+        e_db = ttk.Entry(frm, textvariable=v_db, width=24)
+        e_db.grid(row=12, column=1, columnspan=3, sticky="w")
+        ttk.Label(frm, text="Door w × h (m)").grid(row=13, column=0, sticky="w", padx=(22, 6), pady=(3, 0))
+        df = ttk.Frame(frm)
+        df.grid(row=13, column=1, columnspan=3, sticky="w", pady=(3, 0))
+        e_dw = ttk.Spinbox(df, from_=0, to=10, increment=0.05, textvariable=v_dw, width=6)
+        e_dw.pack(side="left")
+        ttk.Label(df, text=" × ").pack(side="left")
+        e_dh = ttk.Spinbox(df, from_=0, to=10, increment=0.05, textvariable=v_dh, width=6)
+        e_dh.pack(side="left")
+
+        def refresh():
+            st = lambda on: ["!disabled"] if on else ["disabled"]     # noqa: E731
+            e_ch.state(st(v["ceiling"].get() or (v["walls"].get() and v_wc.get())))
+            c_wc.state(st(v["walls"].get()))
+            e_wh.state(st(v["walls"].get() and not v_wc.get()))
+            need = v["walls"].get() or v["floor"].get()
+            c_dr.state(st(need))
+            for w in (e_db, e_dw, e_dh):
+                w.state(st(need and v_dr.get()))
+        refresh()
+        res = {}
+
+        def ok():
+            ks = [k for k in ("floor", "ceiling", "walls") if v[k].get()]
+            if not ks:
+                messagebox.showwarning(APP_NAME, "Tick Flooring, Ceiling or Walls.", parent=dlg)
+                return
+            try:
+                ch, wh = float(v_ch.get() or 0), float(v_wh.get() or 0)
+                dw, dh = float(v_dw.get() or 0), float(v_dh.get() or 0)
+            except ValueError:
+                messagebox.showwarning(APP_NAME, "Heights and door sizes must be numbers (m).", parent=dlg)
+                return
+            if "walls" in ks and (ch if v_wc.get() else wh) <= 0:
+                messagebox.showwarning(APP_NAME, "Give the wall height (or the ceiling height).", parent=dlg)
+                return
+            if "ceiling" in ks and ch <= 0:
+                messagebox.showwarning(APP_NAME, "Give the ceiling height.", parent=dlg)
+                return
+            res.update({k: k in ks for k in ("floor", "ceiling", "walls")}, ceil_h=ch, wall_h=wh,
+                       wall_to_ceiling=v_wc.get(), door_blocks=v_db.get() if v_dr.get() else "",
+                       door_w=dw, door_h=dh)
+            self.v_fp_kinds.set(",".join(ks))
+            self.v_fp_ceil_h.set(v_ch.get())
+            self.v_fp_wall_h.set(v_wh.get())
+            self.v_fp_wall_ceil.set(v_wc.get())
+            self.v_fp_doors.set(v_dr.get())
+            self.v_rdoor.set(v_db.get())
+            self.v_rdw.set(dw)
+            self.v_rdh.set(dh)
+            dlg.destroy()
+        bf = ttk.Frame(frm)
+        bf.grid(row=14, column=0, columnspan=4, sticky="e", pady=(14, 0))
+        ttk.Button(bf, text="Continue  ›", style="Accent.TButton", command=ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="Cancel", command=dlg.destroy).pack(side="left")
+        dlg.bind("<Return>", lambda _e: ok())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.grab_set()
+        self.wait_window(dlg)
+        return res or None
 
     # ----- Plaster & Paint launcher (QS_AI_Takeoff lives next to this script) -------------
     def _qs_pp_dir(self):
@@ -14559,11 +17249,12 @@ class App(tk.Tk):
         if exe.lower().endswith("python.exe"):          # no console window behind the GUI
             w = exe[:-10] + "pythonw.exe"
             exe = w if os.path.isfile(w) else exe
+        frozen = getattr(sys, "frozen", False)          # QS_CORE.exe build: the exe starts the tool itself
         log = os.path.join(d, "logs", "launcher_stderr.txt")
         try:
             os.makedirs(os.path.dirname(log), exist_ok=True)
             err = open(log, "w", encoding="utf-8")
-            args = [exe, main]
+            args = [exe, "--walls-rooms", main] if frozen else [exe, main]
             th = getattr(getattr(self, "theme", None), "name", None)
             if th:                                          # open the tool in the same theme as V6
                 args += ["--theme", th]
@@ -14616,18 +17307,32 @@ class App(tk.Tk):
         if not prep:
             return
         files, s, conv, _acad, out_dir = prep
+        if not _pats(self.v_fp_walls.get(), default=None):
+            messagebox.showwarning(APP_NAME, "Tick the wall / column layers first (📋 List all layers).")
+            return
+        qty = self._fp_takeoff_dialog()
+        if not qty:
+            return
+        kind_layer = {"floor": "QTY-FLOOR", "ceiling": "QTY-CEILING", "walls": "QTY-WALLS"}
+        ks = [k for k in ("floor", "ceiling", "walls") if qty[k]]
+        if self.v_fp_layer.get() in list(kind_layer.values()) + ["QTY-FLOOR-CEILING", "QTY-ROOMS"]:
+            self.v_fp_layer.set(kind_layer[ks[0]] if len(ks) == 1 else "QTY-ROOMS")
         style = self._floorpoly_dialog()
         if not style:
             return
-        layer, lw, color, material, start_no = style
+        layer, lw, color, material, start_no, text_mm = style
         rgb = _fp_rgb(color)
         eng = qs_room_engine(self._qs_pp_dir())
         try:
             opts = dict(wall_layers=self.v_fp_walls.get(), name_layers=self.v_fp_names.get(),
                         gap=float(self.v_fp_gap.get()), min_area=float(self.v_fp_min.get()),
-                        max_area=float(self.v_fp_max.get()))
+                        max_area=float(self.v_fp_max.get()), tol_m=float(self.v_fp_tol.get()) / 1000.0,
+                        snap_m=float(self.v_fp_snap.get()) / 1000.0, side_gap_m=float(self.v_fp_side.get()))
+            if not 0 < opts["tol_m"] <= 0.05:
+                raise ValueError
         except (ValueError, tk.TclError):
-            messagebox.showwarning(APP_NAME, "Opening width and areas must be numbers.")
+            messagebox.showwarning(APP_NAME, "Tolerances, opening width and areas must be numbers "
+                                             "(line tolerance 0.1 - 50 mm).")
             return
         replace, save = self.v_fp_replace.get(), self.v_fp_save.get()
         self._save_cfg()
@@ -14655,14 +17360,15 @@ class App(tk.Tk):
                         continue
                     if start_no is not None:                  # each drawing is numbered from the start number
                         fp_number_rooms(rooms, start_no)
+                    fp_room_quantities(doc, rooms, f_u, qty)
                     if path.lower().endswith(".dxf"):
                         base, ext = os.path.splitext(path)
                         target = base + "_POLY" + ext
-                        fp_write_dxf(doc, rooms, layer, lw, f_u, rgb, replace, material)
+                        fp_write_dxf(doc, rooms, layer, lw, f_u, rgb, replace, material, text_mm)
                         doc.saveas(target)
                         where = "saved copy " + os.path.basename(target)
                     else:
-                        fp_write_com(path, rooms, layer, lw, f_u, rgb, replace, save, material)
+                        fp_write_com(path, rooms, layer, lw, f_u, rgb, replace, save, material, text_mm)
                         target = path
                         where = "drawn in AutoCAD" + (" and saved" if save else " (not saved)")
                     for r in rooms:
@@ -14744,6 +17450,8 @@ class App(tk.Tk):
             self.tool_tables["text"][0].set(h, rows, fm)
 
     def _on_tool_done(self, payload):
+        if payload and payload[0] == "strip":          # v8.9 Strip Take-off (qs_strip_page.py)
+            return self._strip_done(payload)
         tool, data, out_dir = payload
         self._busy_tools(False)
         if tool in ("rename", "rnload"):
@@ -14793,15 +17501,27 @@ class App(tk.Tk):
                     len(data), fmt_num(sum(r["area"] for r in data)), sum(q for *_x, q in lrows),
                     os.path.basename(path)))
             elif tool == "floorpoly":
-                hdr = ["Subfolder", "Drawing", "No. (Thickness)", "Room", "Area (m²)", "Perimeter (m)", "Layer",
-                       "Output file"]
-                rows = [(r["subfolder"], r["drawing"], r.get("no"), r["name"], r["area"], r["perimeter"], r["layer"],
-                         r["target"]) for r in sorted(data, key=lambda r: (r["subfolder"], r["drawing"],
-                                                                            r.get("no") is None, r.get("no") or 0))]
-                fm = [None, None, "0", None, "#,##0.00", "#,##0.00", None, None]
+                cols = [("Subfolder", "subfolder", None), ("Drawing", "drawing", None),
+                        ("No. (Thickness)", "no", "0"), ("Room (Material)", "name", None),
+                        ("Area (m²)", "area", "#,##0.00"), ("Perimeter (m)", "perimeter", "#,##0.00")]
+                opt = [("Doors", "doors", "0"), ("Floor (m²)", "floor", "#,##0.00"),
+                       ("Skirting (m)", "skirting", "#,##0.00"), ("Ceiling (m²)", "ceiling", "#,##0.00"),
+                       ("Ceiling H (m)", "ceil_h", "0.00"), ("Wall H (m)", "wall_h", "0.00"),
+                       ("Wall Gross (m²)", "wall_gross", "#,##0.00"), ("Door Deduction (m²)", "wall_ded", "#,##0.00"),
+                       ("Wall Net (m²)", "wall_net", "#,##0.00")]
+                cols += [c for c in opt if any(c[1] in r for r in data)]
+                cols += [("Layer", "layer", None), ("Output file", "target", None)]
+                hdr = [c[0] for c in cols]
+                rows = [tuple(r.get(c[1]) for c in cols)
+                        for r in sorted(data, key=lambda r: (r["subfolder"], r["drawing"],
+                                                             r.get("no") is None, r.get("no") or 0))]
+                fm = [c[2] for c in cols]
+                tot = [i for i, c in enumerate(cols) if c[1] in ("area", "perimeter", "doors", "floor", "skirting",
+                                                                   "ceiling", "wall_gross", "wall_ded", "wall_net")]
                 table.set(hdr[1:], [r[1:] for r in rows], fm[1:])
-                path = os.path.join(out_dir, "Floor_Ceiling_Polylines_%s.xlsx" % ts)
-                write_simple_workbook(path, [("Rooms", hdr, rows, fm, [4, 5])])
+                kinds = "_".join(k.title() for k in self.v_fp_kinds.get().split(",") if k) or "Rooms"
+                path = os.path.join(out_dir, "2D_Takeoff_%s_%s.xlsx" % (kinds, ts))
+                write_simple_workbook(path, [("Rooms", hdr, rows, fm, tot)])
                 info.configure(text="%d polylines  ·  %s m²  ·  %s" % (
                     len(data), fmt_num(sum(r["area"] for r in data)), os.path.basename(path)))
             elif tool == "text":
@@ -14916,7 +17636,8 @@ class App(tk.Tk):
                    hint="blank = <category>_Takeoff.xlsx next to the PDFs")
         self.btn_ffe_run = ttk.Button(L, text="▶  Count & export Excel", style="Accent.TButton", command=self._ffe_run)
         self.btn_ffe_run.grid(row=28, column=0, columnspan=3, sticky="ew", pady=(12, 2))
-        ttk.Button(L, text="🔍  Review / correct in the full FF&E app…", command=self._ffe_open_app).grid(
+        self._ffe_build_review_tab(tn)
+        ttk.Button(L, text="🔍  Review & preview the drawings", command=self._ffe_open_app).grid(
             row=29, column=0, columnspan=3, sticky="ew", pady=(4, 2))
         ttk.Label(L, text="The full app opens the session saved with the Excel: preview every drawing, move / add / "
                           "remove items, mark-ups, then export again.", style="CardMuted.TLabel", wraplength=360,
@@ -15006,7 +17727,6 @@ class App(tk.Tk):
         self.btn_ffe_run.configure(state="disabled")
         self.stop_event.clear()
         self._log("FF&E take-off - %d PDF file(s)" % getattr(self, "_ffe_n", 0), "head")
-        n_all = max(1, getattr(self, "_ffe_n", 1))
         prog = lambda i, n: self.q.put(("cadprog", None, ("FF&E", 0, 1, "Reading PDF %d / %d" % (i, n),
                                                           (i / max(1, n)) * 0.85)))
 
@@ -15061,39 +17781,828 @@ class App(tk.Tk):
         self._log("FF&E take-off: " + txt, "head")
         self._status("FF&E take-off done - %s" % (os.path.basename(saved) if saved else "nothing written"))
         self._ffe_last = saved
+        if results:
+            F = self._ffe_mod()
+            src = list(self.v_ffe_src)
+            ses = F.session_file_for(saved) if saved else None
+            try:
+                cache = F.cache_path_for(F.collect_pdfs(src))
+            except Exception:
+                cache = None
+            self._ffe_show_review(results, dict(cache=cache, file=ses if ses and os.path.isfile(ses) else None,
+                                                meta=dict(sources=src, out=os.path.abspath(saved) if saved else "")))
         if saved:
             self.last_output = saved
             msg = "✓ FF&E take-off done\n\n%s\n\nExcel:\n%s" % (txt, saved)
             if err:
                 msg += "\n\n⚠ %s" % err
-            if tot_rev:
-                msg += "\n\n%d item(s) need a look - press 🔍 Review / correct in the full FF&E app." % tot_rev
+            msg += "\n\nEvery drawing is open in 🔍 Review & preview" + (
+                " - %d item(s) need a look." % tot_rev if tot_rev else ".")
             if messagebox.askyesno(APP_NAME, msg + "\n\nOpen the Excel now?"):
                 self._open_path(saved)
         else:
             messagebox.showwarning(APP_NAME, "FF&E take-off: nothing was written.\n\n%s" % (err or "Stopped."))
 
     def _ffe_open_app(self):
-        """The full FF&E program (review window, mark-ups, sessions) in its own window - with the last session."""
-        here = os.path.dirname(os.path.abspath(__file__))
-        script = os.path.join(here, self.FFE_MODULE + ".py")
-        if not os.path.isfile(script):
-            messagebox.showerror(APP_NAME, "qs_ffe_takeoff.py is missing next to QS CORE.")
+        """Review & preview of the FF&E take-off INSIDE QS CORE (no second program window): the last count, else
+        the session saved next to the last Excel, else a session file you pick."""
+        if getattr(self, "_ffe_results", None):
+            self._ffe_show_review(self._ffe_results, self._ffe_session)
             return
-        args = [sys.executable, script]
         last = getattr(self, "_ffe_last", None)
-        if last:
-            ses = os.path.splitext(os.path.abspath(last))[0] + ".ffe"
-            if os.path.isfile(ses):
-                args.append(ses)
+        F = self._ffe_mod()
+        if F is None:
+            return
+        ses = F.session_file_for(last) if last else None
+        if ses and os.path.isfile(ses):
+            self._ffe_load_session(ses)
+        else:
+            self._ffe_pick_session()
+
+    # ---------- Navisworks Tools ----------
+    def _build_navis_tab(self, tab):
+        tn = ttk.Notebook(tab)
+        tn.grid(row=0, column=0, sticky="nsew")
+        self.navis_nb = tn
+        self._nb_page[str(tn)] = "navis"
+        self.v_pcs_target = tk.StringVar(value="All Navisworks on this PC")
+        self.v_pcs_ses = tk.StringVar()
+        L, T, I = self._tool_page(tn, "  📍 Spotter Studio  ", "Spotter Takeoff Studio  ·  Navisworks add-in",
+                                  PCS_SLOGAN + ".  Zones and floors from DWG, Quick Find, selection sets, markup, "
+                                  "CSI take-off to Excel and snapped, numbered points.")
+        self.pcs_table, self.pcs_info = T, I
+        bold = self.theme.font(10, "bold")
+        sec = lambda r, t: ttk.Label(L, text=t, style="Card.TLabel", font=bold).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(12, 2))
+        sec(2, "1 · Navisworks on this PC")
+        self.lbl_pcs_nw = ttk.Label(L, text="Looking…", style="CardMuted.TLabel", wraplength=360, justify="left")
+        self.lbl_pcs_nw.grid(row=3, column=0, columnspan=3, sticky="w")
+        self.cb_pcs_target = ttk.Combobox(L, textvariable=self.v_pcs_target, state="readonly")
+        self._trow(L, 4, "Install into", self.cb_pcs_target)
+        self.btn_pcs_inst = ttk.Button(L, text="⬇  Install / update the add-in", style="Accent.TButton",
+                                       command=self._pcs_install)
+        self.btn_pcs_inst.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        bf = ttk.Frame(L, style="Card.TFrame")
+        bf.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        bf.columnconfigure((0, 1, 2), weight=1)
+        ttk.Button(bf, text="↻  Detect", command=self._pcs_detect).grid(row=0, column=0, sticky="ew")
+        ttk.Button(bf, text="▶  Navisworks", command=self._pcs_open_navis).grid(row=0, column=1, sticky="ew",
+                                                                                   padx=4)
+        ttk.Button(bf, text="Uninstall", command=self._pcs_uninstall).grid(row=0, column=2, sticky="ew")
+        ttk.Label(L, text="Close Navisworks before installing. Windows asks once for administrator rights (the "
+                          "add-in goes into Navisworks' Plugins folder). Then: Navisworks › Tool add-ins tab › "
+                          "Spotter Takeoff Studio.", style="CardMuted.TLabel", wraplength=360,
+                  justify="left").grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        sec(9, "2 · Saved points  (no Navisworks needed)")
+        self.cb_pcs_ses = ttk.Combobox(L, textvariable=self.v_pcs_ses, state="readonly")
+        self.cb_pcs_ses.bind("<<ComboboxSelected>>", lambda e: self._pcs_show())
+        self._trow(L, 10, "Model", self.cb_pcs_ses)
+        self.lbl_pcs_set = ttk.Label(L, text="", style="CardMuted.TLabel", wraplength=360, justify="left")
+        self.lbl_pcs_set.grid(row=12, column=0, columnspan=3, sticky="w")
+        self.btn_pcs_xl = ttk.Button(L, text="📊  Export Excel", style="Accent.TButton", command=self._pcs_export)
+        self.btn_pcs_xl.grid(row=13, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        bf2 = ttk.Frame(L, style="Card.TFrame")
+        bf2.grid(row=14, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        bf2.columnconfigure((0, 1), weight=1)
+        ttk.Button(bf2, text="📂  Open a .json list…", command=self._pcs_open_json).grid(row=0, column=0, sticky="ew")
+        ttk.Button(bf2, text="📁  Points folder", command=lambda: self._pcs_open_dir(pcs_data_dir())).grid(
+            row=0, column=1, sticky="ew", padx=(4, 0))
+        ttk.Label(L, text="Coordinates use the add-in's own Units and calibration (Settings › Coordinate system "
+                          "in the panel), so the Excel matches what you saw in Navisworks.", style="CardMuted.TLabel",
+                  wraplength=360, justify="left").grid(row=15, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        sec(16, "3 · Help")
+        bf3 = ttk.Frame(L, style="Card.TFrame")
+        bf3.grid(row=17, column=0, columnspan=3, sticky="ew")
+        bf3.columnconfigure((0, 1), weight=1)
+        ttk.Button(bf3, text="📘  User guide", command=lambda: self._open_path(
+            os.path.join(pcs_source_dir(), "README.md"))).grid(row=0, column=0, sticky="ew")
+        ttk.Button(bf3, text="🧾  Add-in log", command=self._pcs_logs).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        for k_, (txt_, fn_) in enumerate((("📕  Floor take-off guide (EN)", "Floor take-off guide (EN).pdf"),
+                                          ("📕  Floor take-off guide (AR)", "Floor take-off guide.pdf"))):
+            ttk.Button(bf3, text=txt_, command=lambda f_=fn_: self._open_path(os.path.join(pcs_source_dir(), f_))
+                       if os.path.isfile(os.path.join(pcs_source_dir(), f_)) else messagebox.showinfo(
+                           APP_NAME, "The guide is not in %s" % pcs_source_dir())).grid(
+                row=1, column=k_, sticky="ew", padx=(4 if k_ else 0, 0), pady=(4, 0))
+        self._pcs_extra = []                      # lists opened from a .json file (kept for this run)
+        self.after(600, self._pcs_detect)
+        self._build_spotter_review(tn)
+
+    # ---------- Navisworks Tools › Take-off Review (v8.7) ----------
+    SPR_ALL = "All"
+    SPR_GROUPS = [("CSI division", "division"), ("Zone", "zone"), ("Floor", "floor"), ("CSI section", "csi_section"),
+                  ("Category", "category"), ("Material", "material")]
+
+    def _build_spotter_review(self, tn):
+        """Read the take-off Excel exported by Spotter Takeoff Studio: KPIs, a chart, the add-in's own checks and
+        the take-off lines, filtered by zone / floor / unit / division."""
+        page = ttk.Frame(tn, style="Card.TFrame", padding=10)
+        tn.add(page, text="  📊 Take-off Review  ")
+        self._reg("navis", tn, page)
+        page.columnconfigure(1, weight=1)
+        page.rowconfigure(0, weight=1)
+        holder = ttk.Frame(page, style="Card.TFrame", width=410)
+        holder.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
+        holder.grid_propagate(False)
+        holder.rowconfigure(0, weight=1)
+        holder.columnconfigure(0, weight=1)
+        sf = ScrollFrame(holder, self, kind="Card")
+        sf.grid(row=0, column=0, sticky="nsew")
+        L = sf.inner
+        L.columnconfigure(1, weight=1)
+        bold = self.theme.font(10, "bold")
+        ttk.Label(L, text="Take-off Review  ·  " + PCS_TITLE, style="Card.TLabel", font=self.theme.font(12, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self._guide(L, "Take-off Review", row=1, wrap=330)
+        sec = lambda r, t: ttk.Label(L, text=t, style="Card.TLabel", font=bold).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(12, 2))
+        self.spr = None                                       # the workbook read (qs_spotter.read_takeoff)
+        recent = [p_ for p_ in (self.cfg.get("spotter_recent") or []) if isinstance(p_, str)][:10]
+        self.spr_recent = recent
+        self.v_spr_file = tk.StringVar(value="")
+        self.v_spr_zone, self.v_spr_floor = tk.StringVar(value=self.SPR_ALL), tk.StringVar(value=self.SPR_ALL)
+        self.v_spr_unit, self.v_spr_div = tk.StringVar(value=""), tk.StringVar(value=self.SPR_ALL)
+        self.v_spr_search, self.v_spr_flag = tk.StringVar(value=""), tk.BooleanVar(value=False)
+        self.v_spr_group = tk.StringVar(value=self.SPR_GROUPS[0][0])
+        sec(2, "1 · Take-off workbook")
+        ttk.Button(L, text="📂  Open take-off Excel…", style="Accent.TButton", command=self._spr_pick).grid(
+            row=3, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        self.cb_spr_recent = ttk.Combobox(L, textvariable=self.v_spr_file, state="readonly",
+                                          values=[os.path.basename(p_) for p_ in recent])
+        self.cb_spr_recent.bind("<<ComboboxSelected>>", lambda e: self._spr_recent_pick())
+        self._trow(L, 4, "Recent", self.cb_spr_recent)
+        self.lbl_spr_meta = ttk.Label(L, text="No take-off read yet - export one from the add-in's take-off window "
+                                              "(Export Excel), then open it here.", style="CardMuted.TLabel",
+                                      wraplength=360, justify="left")
+        self.lbl_spr_meta.grid(row=6, column=0, columnspan=3, sticky="w")
+        self.lbl_spr_warn = tk.Label(L, text="", anchor="w", justify="left", wraplength=360, padx=8, pady=4)
+        self.lbl_spr_warn.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.lbl_spr_warn.grid_remove()
+
+        def warn_colors(c=None):
+            c = self.theme.c
+            self.lbl_spr_warn.configure(bg=blend(c["card"], c["warn"], 0.16), fg=c["fg"],
+                                        font=self.theme.font(9, "bold"))
+        warn_colors()
+        self.theme.listeners.append(warn_colors)
+        sec(8, "2 · Filter")
+        self.cb_spr = {}
+        for r_, (lbl, var, key) in enumerate((("Zone", self.v_spr_zone, "zone"), ("Floor", self.v_spr_floor, "floor"),
+                                              ("Unit", self.v_spr_unit, "unit"), ("CSI division", self.v_spr_div,
+                                                                                  "division")), start=9):
+            cb = ttk.Combobox(L, textvariable=var, state="readonly")
+            cb.bind("<<ComboboxSelected>>", lambda e: self._spr_apply(animate=True))
+            self._trow(L, 9 + (r_ - 9) * 2, lbl, cb)
+            self.cb_spr[key] = cb
+        se = ttk.Entry(L, textvariable=self.v_spr_search)
+        se.bind("<KeyRelease>", lambda e: self._spr_apply_later())
+        self._trow(L, 17, "Search", se, hint="Description / section / family / type / material  ·  * ? wildcards")
+        ttk.Checkbutton(L, text="Only the lines to look at  (no floor · level · part counted)",
+                        variable=self.v_spr_flag, style="Card.TCheckbutton",
+                        command=lambda: self._spr_apply(animate=True)).grid(row=19, column=0, columnspan=3,
+                                                                            sticky="w", pady=(4, 0))
+        ttk.Button(L, text="↺  Clear filters", command=self._spr_clear).grid(row=20, column=0, columnspan=3,
+                                                                          sticky="ew", pady=(6, 0))
+        sec(21, "3 · Chart & export")
+        cbg = ttk.Combobox(L, textvariable=self.v_spr_group, state="readonly", values=[g[0] for g in self.SPR_GROUPS])
+        cbg.bind("<<ComboboxSelected>>", lambda e: self._spr_apply(animate=True))
+        self._trow(L, 22, "Chart by", cbg)
+        bfx = ttk.Frame(L, style="Card.TFrame")
+        bfx.grid(row=24, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        bfx.columnconfigure((0, 1), weight=1)
+        ttk.Button(bfx, text="⬇  Export view to Excel", command=self._spr_export).grid(row=0, column=0, sticky="ew")
+        ttk.Button(bfx, text="📊  Open the workbook", command=lambda: self._open_path(self.spr["path"])
+                   if self.spr else None).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        right = ttk.Frame(page, style="Card.TFrame")
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(2, weight=2)
+        right.rowconfigure(3, weight=3)
+        self.lbl_spr_info = ttk.Label(right, text="Open a take-off Excel to review it.", style="CardMuted.TLabel")
+        self.lbl_spr_info.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        kp = ttk.Frame(right, style="Card.TFrame")
+        kp.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        self.spr_kpi = {}
+        for i, (t_, ic, ck, dec) in enumerate((("Take-off lines", "files", "accent", 0),
+                                                ("Elements", "entities", "accent2", 0),
+                                                ("Quantity", "area", "ok", 2),
+                                                ("Checks to look at", "fail", "err", 0))):
+            kp.columnconfigure(i, weight=1, uniform="spk")
+            card = KpiCard(kp, self, t_, ic, ck, dec)
+            card.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
+            self.spr_kpi[ic] = card
+        mid = ttk.Frame(right, style="Card.TFrame")
+        mid.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        mid.columnconfigure(0, weight=1, uniform="spm")       # equal halves: the checks table must not squeeze
+        mid.columnconfigure(1, weight=1, uniform="spm")       # the chart (a Treeview asks for its full width)
+        mid.rowconfigure(0, weight=1)
+        self.spr_chart = BarChart(mid, self, on_click=self._spr_chart_click)
+        self.spr_chart.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.spr_checks = ResultTable(mid, self)
+        self.spr_checks.grid(row=0, column=1, sticky="nsew")
+        self.spr_table = ResultTable(right, self)
+        self.spr_table.grid(row=3, column=0, sticky="nsew")
+        self._spr_after = None
+
+    def _spr_pick(self):
+        p_ = filedialog.askopenfilename(title="Take-off Excel exported by " + PCS_TITLE,
+                                        filetypes=[("Excel", "*.xlsx"), ("All files", "*.*")],
+                                        initialdir=os.path.dirname(self.spr_recent[0]) if self.spr_recent else
+                                        (self.v_outdir.get() or os.path.expanduser("~")))
+        if p_:
+            self._spr_load(p_)
+
+    def _spr_recent_pick(self):
+        i = self.cb_spr_recent.current()
+        if 0 <= i < len(self.spr_recent):
+            self._spr_load(self.spr_recent[i])
+
+    def _spr_load(self, path):
+        if QSP is None:
+            messagebox.showerror(APP_NAME, "qs_spotter.py is missing next to QS CORE - the take-off review is off.")
+            return
+        if not os.path.isfile(path):
+            messagebox.showerror(APP_NAME, "File not found:\n%s" % path)
+            return
+        self._status("Reading the take-off %s…" % os.path.basename(path))
+        self._log("📊 Take-off review: reading %s" % path, "info")
+
+        def done(res):
+            if isinstance(res, str):
+                self._status("Take-off not read - see the Log")
+                messagebox.showerror(APP_NAME, "Could not read the take-off:\n\n%s" % res)
+                return
+            self.spr = res
+            self.spr_recent = [path] + [p_ for p_ in self.spr_recent if os.path.normcase(p_) != os.path.normcase(path)]
+            self.spr_recent = self.spr_recent[:10]
+            self.cfg["spotter_recent"] = self.spr_recent
+            self.cb_spr_recent.configure(values=[os.path.basename(p_) for p_ in self.spr_recent])
+            self.v_spr_file.set(os.path.basename(path))
+            sm = QSP.summarize(res["items"])
+            self.cb_spr["zone"].configure(values=[self.SPR_ALL] + sm["zones"])
+            self.cb_spr["floor"].configure(values=[self.SPR_ALL] + sorted(
+                sm["floors"], key=QQ.floor_sort_key if QQ else str))
+            self.cb_spr["unit"].configure(values=sm["units"])
+            self.cb_spr["division"].configure(values=[self.SPR_ALL] + sm["divisions"])
+            self.v_spr_zone.set(self.SPR_ALL)
+            self.v_spr_floor.set(self.SPR_ALL)
+            self.v_spr_div.set(self.SPR_ALL)
+            by_u = sm["by_unit"]
+            self.v_spr_unit.set(max(by_u, key=lambda u: sum(1 for it in res["items"] if it["unit"] == u))
+                                if by_u else "")
+            m = res["meta"]
+            self.lbl_spr_meta.configure(text="%s\nModel %s  ·  %s  ·  %d lines  ·  %d sheets" % (
+                res["name"], QSP_model(m.get("model")), m.get("date") or "-", len(res["items"]), len(res["sheets"])))
+            nbad = sum(1 for c in res["checks"] if c["status"] in ("CHECK", "FAILED", "SUSPECT"))
+            if m.get("warning") or nbad:
+                self.lbl_spr_warn.configure(text="⚠  " + "  ".join(
+                    x for x in (m.get("warning"), "%d of the add-in's checks say CHECK - see the list on the right." % nbad
+                                if nbad else "") if x))
+                self.lbl_spr_warn.grid()
+            else:
+                self.lbl_spr_warn.grid_remove()
+            self._log("✓ Take-off read - %d lines, %d checks (%d say CHECK), units %s" % (
+                len(res["items"]), len(res["checks"]), nbad, ", ".join(sm["units"]) or "-"), "ok")
+            self._status("Take-off review: %s" % res["name"])
+            self._spr_apply(animate=True)
+
+        def work():
+            try:
+                return QSP.read_takeoff(path)
+            except Exception as ex:
+                return "%s: %s" % (type(ex).__name__, ex)
+        self._bg(work, done)
+
+    def _spr_clear(self):
+        for v in (self.v_spr_zone, self.v_spr_floor, self.v_spr_div):
+            v.set(self.SPR_ALL)
+        self.v_spr_search.set("")
+        self.v_spr_flag.set(False)
+        self.spr_chart.selected = None
+        self._spr_apply(animate=True)
+
+    def _spr_apply_later(self):
+        if self._spr_after:
+            self.after_cancel(self._spr_after)
+        self._spr_after = self.after(250, lambda: self._spr_apply())
+
+    def _spr_lines(self, unit_only=False):
+        """Take-off lines that pass the filters (the unit filter only when unit_only)."""
+        if not self.spr:
+            return []
+        z, f, d = self.v_spr_zone.get(), self.v_spr_floor.get(), self.v_spr_div.get()
+        q = self.v_spr_search.get().strip().lower()
+        pat = q if any(ch in q for ch in "*?") else ("*%s*" % q if q else "")
+        flag = self.v_spr_flag.get()
+        out = []
+        for it in self.spr["items"]:
+            if z != self.SPR_ALL and it["zone"] != z or f != self.SPR_ALL and it["floor"] != f:
+                continue
+            if d != self.SPR_ALL and it["division"] != d:
+                continue
+            if unit_only and it["unit"] != self.v_spr_unit.get():
+                continue
+            if flag and not QSP.flagged(it):
+                continue
+            if pat and not any(fnmatch.fnmatch(str(it[k]).lower(), pat) for k in
+                               ("description", "csi_section", "csi_code", "family", "type", "material", "category")):
+                continue
+            out.append(it)
+        return out
+
+    def _spr_apply(self, animate=False):
+        if not self.spr:
+            return
+        unit = self.v_spr_unit.get()
+        lines = self._spr_lines()
+        ul = [it for it in lines if it["unit"] == unit]
+        gname, gkey = next((g for g in self.SPR_GROUPS if g[0] == self.v_spr_group.get()), self.SPR_GROUPS[0])
+        data = QSP.group_qty(ul, gkey, unit)[:15]
+        self.spr_chart.set_data(data, "Quantity by %s  ·  %s" % (gname, unit or "-"), unit,
+                                0 if unit.upper() in ("EA", "NO", "NR", "PCS") else 2, animate=animate)
+        nchk = sum(1 for c in self.spr["checks"] if c["status"] in ("CHECK", "FAILED", "SUSPECT"))
+        self.spr_kpi["files"].set(len(lines), animate=animate)
+        self.spr_kpi["entities"].set(sum(int(it["count"] or 0) for it in lines), animate=animate)
+        self.spr_kpi["area"].title = "Quantity  (%s)" % (unit or "-")
+        self.spr_kpi["area"].set(sum(it["qty"] for it in ul), animate=animate)
+        self.spr_kpi["fail"].set(nchk + sum(1 for it in lines if QSP.flagged(it)), animate=animate)
+        rows = [(it["division"], it["zone"], it["floor"], it["csi_code"], it["csi_section"], it["description"],
+                 it["unit"], it["qty"], int(it["count"] or 0), int(it["cut"] or 0), it["counted_pct"],
+                 "⚠ look" if QSP.flagged(it) else "", it["category"], it["family"], it["type"], it["material"],
+                 it["notes"]) for it in lines]
+        self.spr_table.set(["CSI division", "Zone", "Floor / Level", "CSI Code", "CSI Section", "Item Description",
+                            "Unit", "Quantity", "Count", "Elements cut", "Counted %", "Flag", "Category", "Family",
+                            "Type", "Material", "Notes"], rows,
+                           [None, None, None, None, None, None, None, "#,##0.000", "0", "0", "0.0", None, None, None,
+                            None, None, None])
+        chk = [(("⚠ " if c["status"] in ("CHECK", "FAILED", "SUSPECT") else "✓ ") + c["status"], c["check"],
+                c["value"] if isinstance(c["value"], (int, float)) else (c["value"] or ""), c["meaning"],
+                c["part"].split(".", 1)[-1].strip() if c["part"] else "")
+               for c in sorted(self.spr["checks"], key=lambda c: c["status"] == "OK")]
+        self.spr_checks.set(["Status", "Add-in check", "Value", "What it means", "Part"], chk,
+                            [None, None, "#,##0.###", None, None])
+        tot = ", ".join("%s %s" % (fmt_num(v), u) for u, v in sorted(
+            QSP.summarize(lines)["by_unit"].items()))
+        self.lbl_spr_info.configure(text="%d of %d lines  ·  %s  ·  click a bar to filter" % (
+            len(lines), len(self.spr["items"]), tot or "nothing in view"))
+
+    def _spr_chart_click(self, label):
+        """A bar = a filter on that group (zone / floor / division); other groupings filter by search."""
+        gkey = next((g[1] for g in self.SPR_GROUPS if g[0] == self.v_spr_group.get()), "division")
+        var = {"zone": self.v_spr_zone, "floor": self.v_spr_floor, "division": self.v_spr_div}.get(gkey)
+        if var is not None:
+            var.set(label if label else self.SPR_ALL)
+        else:
+            self.v_spr_search.set(label or "")
+        self._spr_apply()
+
+    def _spr_export(self):
+        lines = self._spr_lines()
+        if not lines:
+            messagebox.showinfo(APP_NAME, "No take-off lines in view - open a take-off and check the filters.")
+            return
+        base = os.path.splitext(self.spr["name"])[0]
+        out = filedialog.asksaveasfilename(title="Save the filtered take-off as", defaultextension=".xlsx",
+                                           initialfile="%s_Review_%s.xlsx" % (base, time.strftime("%Y%m%d_%H%M")),
+                                           initialdir=os.path.dirname(self.spr["path"]),
+                                           filetypes=[("Excel", "*.xlsx")])
+        if not out:
+            return
+        hd = ["CSI division", "Zone", "Floor / Level", "CSI Code", "CSI Section", "Item Description", "Unit",
+              "Quantity", "Count", "Elements cut", "Counted %", "Look at", "Category", "Family", "Type", "Material",
+              "Notes"]
+        rows = [(it["division"], it["zone"], it["floor"], it["csi_code"], it["csi_section"], it["description"],
+                 it["unit"], it["qty"], int(it["count"] or 0), int(it["cut"] or 0), it["counted_pct"],
+                 "Yes" if QSP.flagged(it) else "", it["category"], it["family"], it["type"], it["material"],
+                 it["notes"]) for it in lines]
+        n = len(rows)
+        units = sorted({it["unit"] for it in lines})
+        tot = [(u, "=SUMIF('Take-off review'!$G$2:$G$%d,A%d,'Take-off review'!$H$2:$H$%d)" % (n + 1, k + 2, n + 1),
+                "=COUNTIF('Take-off review'!$G$2:$G$%d,A%d)" % (n + 1, k + 2)) for k, u in enumerate(units)]
+        filt = "Zone %s · Floor %s · Division %s · Search '%s'%s" % (
+            self.v_spr_zone.get(), self.v_spr_floor.get(), self.v_spr_div.get(), self.v_spr_search.get(),
+            " · only lines to look at" if self.v_spr_flag.get() else "")
+        src = [("Source take-off", self.spr["path"]), ("Model", self.spr["meta"].get("model") or "-"),
+               ("Exported by the add-in", self.spr["meta"].get("date") or "-"), ("Filters", filt),
+               ("Lines", n)]
+
+        def work():
+            return write_simple_workbook(out, [
+                ("Take-off review", hd, rows, [None] * 7 + ["#,##0.000", "0", "0", "0.0"] + [None] * 6, [8, 9]),
+                ("Totals per unit", ["Unit", "Quantity", "Lines"], tot, [None, "#,##0.000", "0"], None),
+                ("Source", ["Item", "Value"], src, [None, None], None)])
+
+        def done(path):
+            self._log("⬇ Take-off review exported - %d line(s) → %s" % (n, path), "ok")
+            self._status("Exported - %s" % os.path.basename(path))
+            if messagebox.askyesno(APP_NAME, "Saved:\n%s\n\nOpen it now?" % path):
+                self._open_path(path)
+        self._bg(work, done)
+
+    def _pcs_detect(self):
+        """Find Navisworks + the saved point lists in the background (a registry / drive scan can take a moment)."""
+        def work():
+            return navis_find_installs(), pcs_sessions()
+
+        def done(res):
+            self._pcs_nw, ses = res
+            self._pcs_sessions = ses + list(self._pcs_extra)
+            ver = pcs_bundled_version()
+            if not self._pcs_nw:
+                txt = ("No Navisworks Manage / Simulate found on this PC." if sys.platform == "win32" else
+                       "Navisworks add-ins install on Windows only.") + "  ·  add-in v%s ready to install" % ver
+            else:
+                n_in = sum(1 for d in self._pcs_nw if d["addin"])
+                lines = ["%s  -  %s" % (d["name"], ("✓ add-in installed %s" % time.strftime(
+                    "%Y-%m-%d", time.localtime(d["addin_time"]))) if d["addin"] else "✗ not installed")
+                    for d in self._pcs_nw]
+                txt = "%d Navisworks  ·  add-in in %d  ·  bundled v%s\n%s" % (len(self._pcs_nw), n_in, ver,
+                                                                           "\n".join(lines))
+            self.lbl_pcs_nw.configure(text=txt)
+            self.cb_pcs_target.configure(values=["All Navisworks on this PC"] + [d["path"] for d in self._pcs_nw])
+            names = ["%s  (%d pts)" % (pcs_model_name(s_["model"]) or "?", len(s_["points"]))
+                     for s_ in self._pcs_sessions]
+            self.cb_pcs_ses.configure(values=["All models"] + names if names else [])
+            if names and self.v_pcs_ses.get() not in ["All models"] + names:
+                self.v_pcs_ses.set(names[0])
+            elif not names:
+                self.v_pcs_ses.set("")
+            self._pcs_show()
+        self._bg(work, done)
+
+    def _bg(self, work, done):
+        """Run work() on a worker thread and done(result) back on the UI thread."""
+        def run():
+            try:
+                r = work()
+            except Exception as ex:
+                r = ex
+            # back to the UI thread through the app queue (Tk must not be called from this thread)
+            self.q.put(("call_ui", None, lambda: done(r) if not isinstance(r, Exception) else self._log(
+                "✕ %s: %s" % (type(r).__name__, r), "err")))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _pcs_chosen(self):
+        ses = getattr(self, "_pcs_sessions", [])
+        v = self.v_pcs_ses.get()
+        if v == "All models":
+            return ses
+        vals = list(self.cb_pcs_ses.cget("values"))
+        i = vals.index(v) - 1 if v in vals else -1
+        return [ses[i]] if 0 <= i < len(ses) else []
+
+    def _pcs_show(self):
+        s = pcs_settings()
+        unit = s["OutputUnit"]
+        cal = any(s[k] for k in ("OffsetX", "OffsetY", "OffsetZ"))
+        self.lbl_pcs_set.configure(text="Units %s  ·  %s  ·  IDs %s001  ·  %d decimals" % (
+            unit, "calibrated (offset %s, %s, %s)" % (fmt_num(s["OffsetX"]), fmt_num(s["OffsetY"]),
+                                                       fmt_num(s["OffsetZ"])) if cal else "no calibration",
+            s["Prefix"], s["Decimals"]))
+        chosen = self._pcs_chosen()
+        rows = []
+        for ses in chosen:
+            model = pcs_model_name(ses["model"])
+            for p in ses["points"]:
+                x, y, z = pcs_out(p, ses["units"], s)
+                rows.append((model, int(p.get("Number") or 0), pcs_label(p, s), x, y, z, p.get("Snap") or "",
+                             p.get("Element") or "", p.get("Created") or ""))
+        f = "#,##0." + "0" * s["Decimals"] if s["Decimals"] else "#,##0"
+        self.pcs_table.set(["Model", "No.", "Point", "X (%s)" % unit, "Y (%s)" % unit, "Z (%s)" % unit, "Snap",
+                            "Element", "Created"], rows, [None, "0", None, f, f, f, None, None, None])
+        sn = pcs_snap_counts([p for ses in chosen for p in ses["points"]])
+        self.pcs_info.configure(text=("%d point(s) in %d model(s)  ·  %d snapped  ·  %d surface only  ·  %d imported"
+                                      % (len(rows), len(chosen), sn["snapped"], sn["surface"], sn["imported"]))
+                                if chosen else "No saved points yet - pick points in Navisworks with the add-in, "
+                                               "they are saved here automatically.")
+
+    def _pcs_stage(self):
+        """Copy the add-in to a writable folder (its installer writes bin\\ and install_log.txt next to itself)."""
+        src = pcs_source_dir()
+        dst = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "QS_CORE", "navisworks",
+                           PCS_NAME)
+        if os.path.isdir(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst)
+        return dst
+
+    def _pcs_install(self):
+        if not os.path.isfile(os.path.join(pcs_source_dir(), "build_and_install.bat")):
+            messagebox.showerror(APP_NAME, "The add-in files are missing:\n%s" % pcs_source_dir())
+            return
+        if sys.platform != "win32":
+            messagebox.showinfo(APP_NAME, "Navisworks add-ins install on Windows only.")
+            return
+        if navis_running():
+            messagebox.showwarning(APP_NAME, "Navisworks is open.\n\nClose it (also Roamer.exe in Task Manager), "
+                                             "then press Install again.")
+            return
         try:
-            kw = {}
-            if os.name == "nt":
-                kw["creationflags"] = 0x08000000             # CREATE_NO_WINDOW (no console behind the app)
-            subprocess.Popen(args, cwd=here, **kw)
-            self._log("FF&E app started%s" % (" with " + os.path.basename(args[-1]) if len(args) > 2 else ""), "info")
+            d_ = self._pcs_stage()
         except Exception as ex:
-            messagebox.showerror(APP_NAME, "The FF&E app could not start:\n%s" % ex)
+            messagebox.showerror(APP_NAME, "Could not prepare the add-in files:\n%s" % ex)
+            return
+        tgt = self.v_pcs_target.get()
+        arg = '"%s"' % tgt if tgt and not tgt.startswith("All ") else None
+        log = os.path.join(d_, "install_log.txt")
+        try:
+            import ctypes
+            ctypes.windll.shell32.ShellExecuteW(None, "open", os.path.join(d_, "build_and_install.bat"), arg, d_, 1)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, "Could not start the installer:\n%s" % ex)
+            return
+        self._log(PCS_TITLE + " v%s: installer started (%s)" % (pcs_bundled_version(), tgt), "head")
+        self._status("Installing the Navisworks add-in - answer the Windows prompt…")
+        self.btn_pcs_inst.configure(state="disabled")
+        t0 = time.time()
+
+        def poll():
+            txt = None
+            try:
+                with open(log, encoding="utf-8-sig", errors="replace") as fh:
+                    txt = fh.read()
+            except OSError:
+                pass
+            ok = re.search(r"Result:\s*(\d+) installed,\s*(\d+) failed", txt or "")
+            err = re.search(r"\[ERROR\][^\n]*", txt or "")
+            waited = time.time() - t0
+            if not ok and not err and (txt is not None and waited < 900 or txt is None and waited < 120):
+                self.after(1500, poll)                     # still building (or the admin prompt is still open)
+                return
+            self.btn_pcs_inst.configure(state="normal")
+            for line in (txt or "").splitlines()[-30:]:
+                if line.strip():
+                    self._log("   " + line.strip(), "err" if "[ERROR]" in line or "[FAILED]" in line else "info")
+            if ok and int(ok.group(1)) > 0:
+                self._status(PCS_TITLE + " installed in %s Navisworks" % ok.group(1))
+                messagebox.showinfo(APP_NAME, "✓ %s v%s is installed in %s Navisworks%s.\n\n"
+                                              "Open Navisworks › Tool add-ins › %s." % (
+                                                  PCS_TITLE, pcs_bundled_version(), ok.group(1),
+                                                  "  (%s failed)" % ok.group(2) if int(ok.group(2)) else "",
+                                                  PCS_TITLE))
+            elif txt is None:
+                self._status("Navisworks add-in: the installer did not start")
+                messagebox.showwarning(APP_NAME, "The installer did not start - was the Windows administrator "
+                                                 "prompt answered with No?\n\nPress Install again and click Yes.")
+            else:
+                self._status("Navisworks add-in: not installed - see the Log")
+                messagebox.showwarning(APP_NAME, "The add-in was not installed.\n\n%s\n\nThe installer's messages are "
+                                                 "in the Log page; the full file:\n%s" % (
+                                                     err.group(0) if err else "", log))
+            self._pcs_detect()
+        self.after(3000, poll)
+
+    def _pcs_uninstall(self):
+        if sys.platform != "win32":
+            return
+        if not messagebox.askyesno(APP_NAME, "Remove " + PCS_TITLE + " from every Navisworks on this PC?\n\n"
+                                             "Your saved points stay in %s." % pcs_data_dir()):
+            return
+        try:
+            import ctypes
+            ctypes.windll.shell32.ShellExecuteW(None, "open", os.path.join(pcs_source_dir(), "uninstall.bat"), None,
+                                                pcs_source_dir(), 1)
+            self._log(PCS_TITLE + ": uninstaller started", "info")
+            self.after(8000, self._pcs_detect)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, "Could not start the uninstaller:\n%s" % ex)
+
+    def _pcs_open_navis(self):
+        nw = getattr(self, "_pcs_nw", [])
+        tgt = self.v_pcs_target.get()
+        pick = [d for d in nw if d["path"] == tgt] or nw
+        exe = os.path.join(pick[-1]["path"], "Roamer.exe") if pick else ""
+        if exe and os.path.isfile(exe):
+            self._open_path(exe)
+        else:
+            messagebox.showinfo(APP_NAME, "No Navisworks found on this PC.")
+
+    def _pcs_open_dir(self, d_):
+        os.makedirs(d_, exist_ok=True)
+        self._open_path(d_)
+
+    def _pcs_logs(self):
+        for f in (os.path.join(pcs_data_dir(), "log.txt"),
+                  os.path.join(os.environ.get("LOCALAPPDATA") or "", "QS_CORE", "navisworks", PCS_NAME,
+                               "install_log.txt")):
+            if os.path.isfile(f):
+                self._open_path(f)
+                return
+        messagebox.showinfo(APP_NAME, "No add-in log yet.")
+
+    def _pcs_open_json(self):
+        p_ = filedialog.askopenfilename(title="Point list saved by " + PCS_TITLE,
+                                        filetypes=[("Point list", "*.json"), ("All files", "*.*")],
+                                        initialdir=os.path.join(pcs_data_dir(), "sessions"))
+        if not p_:
+            return
+        try:
+            d = pcs_load(p_)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, "Not a %s point list:\n%s" % (PCS_TITLE, ex))
+            return
+        d.update(file=p_, saved=os.path.getmtime(p_))
+        self._pcs_extra.append(d)
+        self._pcs_detect()
+        self.v_pcs_ses.set("%s  (%d pts)" % (pcs_model_name(d["model"]) or "?", len(d["points"])))
+
+    def _pcs_export(self):
+        chosen = self._pcs_chosen()
+        if not chosen or not any(s_["points"] for s_ in chosen):
+            messagebox.showinfo(APP_NAME, "No points to export - pick a model with saved points.")
+            return
+        base = os.path.splitext(pcs_model_name(chosen[0]["model"]))[0] if len(chosen) == 1 else "All_models"
+        out = filedialog.asksaveasfilename(title="Save the points as", defaultextension=".xlsx",
+                                           initialfile="%s_Points_%s.xlsx" % (base or "Model",
+                                                                              time.strftime("%Y%m%d_%H%M")),
+                                           initialdir=self.v_outdir.get() or os.path.expanduser("~"),
+                                           filetypes=[("Excel", "*.xlsx")])
+        if not out:
+            return
+        s = pcs_settings()
+
+        def work():
+            return write_pcs_workbook(out, chosen, s)
+
+        def done(path):
+            n = sum(len(s_["points"]) for s_ in chosen)
+            self.last_output = path
+            self.btn_open.configure(state="normal")
+            self._log("📊 Points exported - %d point(s) → %s" % (n, path), "ok")
+            self._status("Points exported - %s" % os.path.basename(path))
+            if self.v_open.get():
+                self._open_path(path)
+        self._bg(work, done)
+
+    # ----- FF&E review & preview (embedded) ------------------------------------
+    def _ffe_build_review_tab(self, tn):
+        pg = ttk.Frame(tn, style="App.TFrame")
+        tn.add(pg, text="  🔍 Review & preview  ")
+        self._reg("pdf", tn, pg)
+        self.ffe_rev_page, self.ffe_rev_nb = pg, tn
+        self._ffe_review, self._ffe_results, self._ffe_session = None, None, None
+        self._ffe_rev_empty()
+        self.theme.listeners.append(lambda c: self._ffe_retheme())
+
+    def _ffe_rev_empty(self):
+        """Placeholder until a take-off is counted or a session is opened."""
+        for w_ in self.ffe_rev_page.winfo_children():
+            w_.destroy()
+        box = ttk.Frame(self.ffe_rev_page, style="Card.TFrame", padding=28)
+        box.place(relx=.5, rely=.4, anchor="center")
+        ttk.Label(box, text="🔍  Review & preview", style="Card.TLabel", font=self.theme.font(16, "bold")).pack(
+            anchor="w")
+        ttk.Label(box, text="Every drawing of the take-off on screen: the counted items on the plan, their rooms and "
+                            "the ones that need a look - correct, add or remove items, mark up, then export the Excel.",
+                  style="CardMuted.TLabel", wraplength=520, justify="left").pack(anchor="w", pady=(6, 16))
+        bf = ttk.Frame(box, style="Card.TFrame")
+        bf.pack(anchor="w")
+        ttk.Button(bf, text="▶  Count the PDFs first", style="Accent.TButton",
+                   command=lambda: self.ffe_rev_nb.select(0)).pack(side="left")
+        ttk.Button(bf, text="📂  Open a saved session (.ffe)…", command=self._ffe_pick_session).pack(
+            side="left", padx=(8, 0))
+
+    def _ffe_palette(self):
+        """The FF&E review colours from the active QS CORE theme."""
+        c = self.theme.c
+        dark = _lum(c["bg"]) < 0.45
+        return dict(bg=c["bg"], card=c["card"], card2=c["panel"], field=c["entry"], orange=c["fg"],
+                    sheet=blend(c["bg"], c["fg"], .10 if dark else .06),
+                    tag_rev=blend(c["card"], c["warn"], .38 if dark else .30),
+                    tag_ok=blend(c["card"], c["ok"], .32 if dark else .24),
+                    tag_info=blend(c["card"], c["accent2"], .28 if dark else .20),
+                    tag_muted=c["muted"], dock_head=c["panel"], dock_fg=c["fg"])
+
+    def _ffe_show_review(self, results, session, start=0):
+        F = self._ffe_mod()
+        if F is None or not results:
+            return
+        self._ffe_close_review()
+        for w_ in self.ffe_rev_page.winfo_children():
+            w_.destroy()
+        self._ffe_results, self._ffe_session = results, session
+        tb = ttk.Frame(self.ffe_rev_page, style="App.TFrame")
+        tb.pack(fill="x", pady=(0, 6))
+        ttk.Button(tb, text="📂  Open session…", command=self._ffe_pick_session).pack(side="left")
+        ttk.Button(tb, text="📁  Relocate PDFs…", command=self._ffe_relocate).pack(side="left", padx=(6, 0))
+        miss = sum(1 for rr in results if not os.path.isfile(str(rr.get("src", ""))))
+        ttk.Label(tb, style="PageSub.TLabel",
+                  text="%d drawing(s)%s" % (len(results), ("  ·  %d PDF(s) not found - press Relocate PDFs" % miss)
+                                            if miss else "")).pack(side="left", padx=(12, 0))
+        host = ttk.Frame(self.ffe_rev_page, style="App.TFrame")
+        host.pack(fill="both", expand=True)
+        try:
+            self._ffe_review = F.open_review_window(self, self._ffe_palette(), self.theme.c["font"], results,
+                                                    self._ffe_export_review, start, session=session, parent=host,
+                                                    on_close=self._ffe_review_closed)
+        except Exception as ex:
+            self._ffe_review = None
+            self._ffe_rev_empty()
+            messagebox.showerror(APP_NAME, "The preview could not open:\n%s: %s" % (type(ex).__name__, ex))
+            return
+        self.show_page("pdf")
+        self.ffe_rev_nb.select(self.ffe_rev_page)
+        self._paint_nav()
+
+    def _ffe_close_review(self):
+        w_ = getattr(self, "_ffe_review", None)
+        self._ffe_review = None
+        if w_ is not None:
+            try:
+                if w_.winfo_exists():
+                    w_.close()                         # auto-saves the corrections to the session cache
+            except Exception:
+                pass
+
+    def _ffe_review_closed(self):
+        self._ffe_review = None
+        self._ffe_rev_empty()
+
+    def _ffe_retheme(self):
+        """Theme switched: rebuild the preview in the new colours (the corrections live in the results)."""
+        if getattr(self, "_ffe_review", None) is not None and self._ffe_results:
+            self.after(50, lambda: self._ffe_show_review(self._ffe_results, self._ffe_session))
+
+    def _ffe_relocate(self):
+        """The PDFs moved: point the drawings to the files with the same names under a folder you pick."""
+        F = self._ffe_mod()
+        if F is None or not self._ffe_results:
+            return
+        d_ = filedialog.askdirectory(title="Folder where the PDFs are now (sub-folders included)")
+        if not d_:
+            return
+        moved, missing = F.relocate_sources(self._ffe_results, d_)
+        self._log("FF&E: %d PDF(s) relocated, %d still missing" % (moved, len(missing)), "warn" if missing else "info")
+        self._ffe_show_review(self._ffe_results, self._ffe_session)
+        if missing:
+            messagebox.showwarning(APP_NAME, "%d PDF(s) found, %d still missing:\n%s" % (
+                moved, len(missing), "\n".join(missing[:12])))
+
+    def _ffe_pick_session(self):
+        F = self._ffe_mod()
+        if F is None:
+            return
+        p_ = filedialog.askopenfilename(title="Open a take-off session", filetypes=[
+            ("Take-off session", "*" + F.SESSION_EXT), ("All files", "*.*")])
+        if p_:
+            self._ffe_load_session(p_)
+
+    def _ffe_load_session(self, path):
+        F = self._ffe_mod()
+        try:
+            results, meta, _saved = F.load_session(path)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, "Could not open the session:\n%s" % ex)
+            return
+        self._ffe_last = meta.get("out") or getattr(self, "_ffe_last", None)
+        self._log("FF&E session opened: %s (%d drawings)" % (os.path.basename(path), len(results)), "info")
+        self._ffe_show_review(results, dict(cache=None, file=path, meta=dict(meta)))
+
+    def _ffe_export_review(self):
+        """'Export Excel...' in the preview: write the corrected take-off (worker thread) + its session."""
+        F = self._ffe_mod()
+        results, ses = self._ffe_results, self._ffe_session or {}
+        if F is None or not results:
+            return
+        out = (ses.get("meta") or {}).get("out") or getattr(self, "_ffe_last", None)
+        if not out:
+            out = filedialog.asksaveasfilename(title="Save the take-off Excel", defaultextension=".xlsx",
+                                               filetypes=[("Excel", "*.xlsx")],
+                                               initialfile="%s_Takeoff.xlsx" % F.category_slug())
+            if not out:
+                return
+        cfg = self._ffe_cfg() or {}
+
+        def log(m):
+            m = str(m)
+            self._log(m, "err" if m.startswith(("[ERROR]", "[FATAL]")) else
+                      "warn" if m.startswith(("[WARN]", "[SKIP]")) else "info")
+
+        def work():
+            saved, err = None, None
+            try:
+                saved, err = F.export_results(results, out, cfg, log)
+                if saved and not err:
+                    sp, _e = F.save_session_beside(saved, results, dict(ses.get("meta") or {}))
+                    if sp:
+                        ses["file"] = sp
+                        ses.setdefault("meta", {})["out"] = os.path.abspath(saved)
+            except Exception as ex:
+                err = "%s: %s" % (type(ex).__name__, ex)
+
+            def done():
+                self._busy_tools(False)
+                if saved and not err:
+                    self._ffe_last = self.last_output = saved
+                    if messagebox.askyesno(APP_NAME, "✓ Excel written with your corrections:\n%s\n\nOpen it now?"
+                                           % saved):
+                        self._open_path(saved)
+                else:
+                    messagebox.showerror(APP_NAME, "The export did not finish:\n%s" % (err or "nothing written"))
+            self.q.put(("call_ui", None, done))
+        self._busy_tools(True)
+        self._log("FF&E export from the preview → %s" % os.path.basename(out), "head")
+        threading.Thread(target=work, daemon=True).start()
 
 
     # ----- 3D takeoff tab ---------------------------------------------------
@@ -15249,12 +18758,46 @@ class App(tk.Tk):
         ttk.Button(ef_, text="✎ Edit name", command=self._t3_edit_name).grid(row=0, column=0, sticky="ew")
         ttk.Button(ef_, text="🎨 Color…", command=self._t3_pick_color).grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Button(ef_, text="↺ Reset", command=self._t3_reset_edits).grid(row=0, column=2, sticky="ew")
-        ttk.Label(L, text="Double-click a 'New name' cell to type your own name · select rows (Ctrl / Shift) and "
-                          "🎨 Color… to give their materials a color in AutoCAD · ✎ Rename materials applies "
-                          "names and colors together.", style="CardMuted.TLabel", wraplength=360,
+        ttk.Label(L, text="Double-click a 'New name' (or select a row + Enter / F2) and type - Enter saves and "
+                          "goes to the next row, Esc cancels · From → To changes every listed name at once · "
+                          "🎨 Color… for the selected rows · ✎ Rename materials applies names and colors together.",
+                  style="CardMuted.TLabel", wraplength=360,
                   justify="left").grid(row=14, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.t3_mat_edit, self.t3_mat_color = {}, {}
+        # ---- From → To: text replacements applied to every listed name, live (your own typed names win)
+        self.t3_rn_rules = [tuple(x) for x in self.cfg.get("mat_from_to", []) if isinstance(x, (list, tuple))
+                            and len(x) == 2]
+        ft_ = ttk.Frame(L, style="Card.TFrame")
+        ft_.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ft_.columnconfigure(1, weight=1)
+        ft_.columnconfigure(3, weight=1)
+        ttk.Label(ft_, text="From → To  (replace text in the new names)", style="Card.TLabel",
+                  font=self.theme.font(10, "bold")).grid(row=0, column=0, columnspan=5, sticky="w")
+        self.v_rn_from, self.v_rn_to = tk.StringVar(), tk.StringVar()
+        ttk.Label(ft_, text="From", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        e_from = ttk.Entry(ft_, textvariable=self.v_rn_from, width=12)
+        e_from.grid(row=1, column=1, sticky="ew", padx=(4, 6), pady=(4, 0))
+        ttk.Label(ft_, text="To", style="Card.TLabel").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        e_to = ttk.Entry(ft_, textvariable=self.v_rn_to, width=12)
+        e_to.grid(row=1, column=3, sticky="ew", padx=(4, 6), pady=(4, 0))
+        ttk.Button(ft_, text="＋ Add", command=self._t3_rule_add).grid(row=1, column=4, sticky="ew", pady=(4, 0))
+        for e_ in (e_from, e_to):
+            e_.bind("<Return>", lambda e: self._t3_rule_add())
+        self.lb_rn_rules = tk.Listbox(ft_, height=3, activestyle="none", bd=0, highlightthickness=1,
+                                      font=self.theme.font(9))
+        self.lb_rn_rules.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        ttk.Button(ft_, text="✕ Remove", command=self._t3_rule_del).grid(row=2, column=4, sticky="new",
+                                                                         pady=(4, 0))
+        self.lb_rn_rules.bind("<Delete>", lambda e: self._t3_rule_del())
+        self.theme.listeners.append(lambda c: self.lb_rn_rules.configure(
+            bg=c["entry"], fg=c["fg"], selectbackground=c["accent"], selectforeground=c["on_accent"],
+            highlightbackground=c["border"]))
+        self.lb_rn_rules.configure(bg=self.theme.c["entry"], fg=self.theme.c["fg"],
+                                   selectbackground=self.theme.c["accent"], highlightbackground=self.theme.c["border"])
+        self._t3_rules_paint()
         T.tv.bind("<Double-1>", self._t3_cell_edit, add="+")
+        T.tv.bind("<Return>", lambda e: self._t3_edit_name(), add="+")
+        T.tv.bind("<F2>", lambda e: self._t3_edit_name(), add="+")
         self._trow(L, 7, "Save", ttk.Combobox(L, textvariable=self.v_lsave, state="readonly", values=LABEL_SAVE),
                    hint="copy → _REN suffix  ·  Save As → you pick the name / folder")
         self.btn_t3_find = ttk.Button(L, text="🔍  Find split materials", command=self._t3_find_split)
@@ -15309,12 +18852,6 @@ class App(tk.Tk):
                    hint="wildcard, e.g. *CORR* (RDIMLAY prefix) or * = all walls with a size layer")
         self._trow(L, 25, "Show", vcb, extra=ttk.Button(
             L, text="🧊 3D", width=6, command=lambda: (self.v_t3_view.set("CAD preview"), self._t3_show_view())))
-        self.btn_t3_sel = ttk.Button(L, text="🎯  Select layers / materials for the Excel…", command=self._t3_select,
-                                     state="disabled")
-        self.btn_t3_sel.grid(row=26, column=0, columnspan=3, sticky="ew", pady=(8, 0))
-        self.lbl_t3_sel = ttk.Label(L, text="All layers · all materials go to the Excel", style="CardMuted.TLabel",
-                                    wraplength=360, justify="left")
-        self.lbl_t3_sel.grid(row=27, column=0, columnspan=3, sticky="w", pady=(2, 0))
         ttk.Label(L, text="Excel output", style="Card.TLabel",
                   font=self.theme.font(10, "bold")).grid(row=28, column=0, columnspan=3, sticky="w", pady=(10, 2))
         self._trow(L, 29, "Excel file", ttk.Entry(L, textvariable=self.v_fr_out),
@@ -15322,19 +18859,44 @@ class App(tk.Tk):
                    hint="blank = Facade_Takeoff_<date>.xlsx in the output folder · a folder also works")
         ttk.Checkbutton(L, text="Open the Excel file when it is ready", variable=self.v_open,
                         style="Card.TCheckbutton").grid(row=31, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(L, text="①  Read the regions", style="Card.TLabel",
+                  font=self.theme.font(10, "bold")).grid(row=32, column=0, columnspan=3, sticky="w", pady=(12, 0))
         self.btn_t3_cad = ttk.Button(L, text="🔄  Refresh / Scan current CAD", style="Accent.TButton",
                                      command=self._t3_scan_cad)
-        self.btn_t3_cad.grid(row=32, column=0, columnspan=3, sticky="ew", pady=(12, 2))
+        self.btn_t3_cad.grid(row=33, column=0, columnspan=3, sticky="ew", pady=(12, 2))
         self.btn_t3_area = ttk.Button(L, text="📊  Facade takeoff - ticked drawings", command=self._t3_extract)
-        self.btn_t3_area.grid(row=33, column=0, columnspan=3, sticky="ew", pady=(4, 2))
-        self.btn_t3_dx = ttk.Button(L, text="📥  From Data Extraction (xlsx / csv)…", command=self._t3_import_dx)
-        self.btn_t3_dx.grid(row=34, column=0, columnspan=3, sticky="ew", pady=(4, 2))
-        self.btn_t3_xlsx = ttk.Button(L, text="📊  Export Excel…", command=lambda: self._t3_write_excel(),
-                                      state="disabled")
-        self.btn_t3_xlsx.grid(row=35, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        self.btn_t3_area.grid(row=34, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        self.btn_t3_dx = ttk.Button(L, text="📥  From an AutoCAD Data Extraction table…", command=self._t3_import_dx)
+        self.btn_t3_dx.grid(row=35, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        ttk.Label(L, text="Only when AutoCAD is not available: the table you exported yourself with AutoCAD's "
+                          "DATAEXTRACTION (Excel / CSV with Area · Hyperlink · Layer · Material) is read instead of "
+                          "the drawing. With AutoCAD open, use 🔄 Scan current CAD.", style="CardMuted.TLabel",
+                  wraplength=360, justify="left").grid(row=36, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        # ② choose what goes in (after reading, before any Excel is written) · ③ export
+        ttk.Label(L, text="②  Choose what goes to the Excel", style="Card.TLabel",
+                  font=self.theme.font(10, "bold")).grid(row=37, column=0, columnspan=3, sticky="w", pady=(12, 2))
+        self.btn_t3_sel = ttk.Button(L, text="🎯  Select layers / materials…", command=self._t3_select,
+                                     state="disabled")
+        self.btn_t3_sel.grid(row=38, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        self.lbl_t3_sel = ttk.Label(L, text="Read the regions first - then tick the layers / materials you want",
+                                    style="CardMuted.TLabel", wraplength=360, justify="left")
+        self.lbl_t3_sel.grid(row=39, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ent_d = ttk.Entry(L, textvariable=self.v_t3_delim, width=6)
+        self._trow(L, 40, "Share delimiter", ent_d,
+                   hint="the character between contractors in a material:  Power-40%@Tawazun-60%  - the Excel "
+                        "splits the shares with formulas at this character")
+        for ev_ in ("<Return>", "<FocusOut>"):
+            ent_d.bind(ev_, lambda e: self._t3_delim_changed())
+        ttk.Label(L, text="③  Export", style="Card.TLabel",
+                  font=self.theme.font(10, "bold")).grid(row=42, column=0, columnspan=3, sticky="w", pady=(12, 2))
+        self.btn_t3_xlsx = ttk.Button(L, text="📊  Export Excel", command=self._t3_export, state="disabled")
+        self.btn_t3_xlsx.grid(row=43, column=0, columnspan=3, sticky="ew", pady=(2, 2))
+        ttk.Checkbutton(L, text="Export right after reading (skip step ②)", variable=self.v_t3_auto,
+                        style="Card.TCheckbutton", command=self._save_cfg).grid(
+            row=44, column=0, columnspan=3, sticky="w", pady=(2, 0))
         ttk.Label(L, text="Subcontractor shares come from material names like  A-30%@B-70%  - or  30%-70%  with the "
                           "names typed on the Subcontractor Materials page.", style="CardMuted.TLabel",
-                  wraplength=360, justify="left").grid(row=36, column=0, columnspan=3, sticky="w", pady=(6, 0))
+                  wraplength=360, justify="left").grid(row=45, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     # -- progress while AutoCAD works
     def _cad_start(self, job):
@@ -15540,6 +19102,13 @@ class App(tk.Tk):
                 new, st = split_new_name(nm, subs, self.v_sub_drop0.get(), self.v_sub_rebuild.get())
             else:
                 new, st = "", "-"
+            if nm not in edits and getattr(self, "t3_rn_rules", None):     # From → To rules
+                base = new or nm
+                out_ = base
+                for a_, b_ in self.t3_rn_rules:
+                    out_ = out_.replace(a_, b_)
+                if out_ != base:
+                    new, st = out_, "From → To"
             if new == nm:
                 new = ""
             bad = new and (set(new) & RN_BAD_CHARS)
@@ -15554,8 +19123,20 @@ class App(tk.Tk):
             return
         T, I = self.tool_tables["split"]
         rows = self._t3_split_rows()
+        try:                                               # keep the view where you were (smooth editing)
+            y0 = T.tv.yview()[0]
+            sel = set(self._t3_sel_names())
+        except (tk.TclError, AttributeError, IndexError):
+            y0, sel = 0.0, set()
         T.set(["Material now", "New name", "Color", "Drawings", "Objects", "Status", "Last run"], rows,
               [None, None, None, "#,##0", "#,##0", None, None])
+        try:
+            keep = [i for i in T.tv.get_children() if T.tv.item(i, "values")[0] in sel]
+            if keep:
+                T.tv.selection_set(keep)
+            T.tv.yview_moveto(y0)
+        except (tk.TclError, IndexError):
+            pass
         ok = sum(1 for r in rows if r[1] and not r[5].startswith(("invalid", "needs")))
         nc = sum(1 for r in rows if r[2])
         I.configure(text="%d materials  ·  %d listed  ·  %d ready to rename  ·  %d to recolor  ·  double-click "
@@ -15630,23 +19211,80 @@ class App(tk.Tk):
         ent.place(x=x, y=y, width=max(w, 220), height=h)
         ent.focus_set()
 
-        def done(_e=None, keep=True):
+        state = {"done": False}
+
+        def done(_e=None, keep=True, move=0):
+            if state["done"]:
+                return "break"
+            state["done"] = True
             val = ent.get().strip()
             ent.destroy()
             if not keep:
-                return
+                tv.focus_set()
+                return "break"
             if set(val) & RN_BAD_CHARS:
                 messagebox.showwarning(APP_NAME, "A material name cannot contain  < > / \\ \" : ; ? * | , = `")
-                return
-            if val and val != old:
-                self.t3_mat_edit[old] = val
-            else:
-                self.t3_mat_edit.pop(old, None)
-            self._t3_split_refresh()
-        ent.bind("<Return>", done)
-        ent.bind("<KP_Enter>", done)
+                return "break"
+            shown = tv.item(iid, "values")[1] or ""
+            changed = val != shown and not (val == old and not shown)
+            if changed:
+                if not val:
+                    self.t3_mat_edit.pop(old, None)        # empty = back to the automatic name
+                else:
+                    self.t3_mat_edit[old] = val            # (typing the current name = keep it as it is)
+            if changed:
+                self._t3_split_refresh()
+            if move:                                       # Enter / Tab / ↓ → the next row's name, ↑ → previous
+                kids = list(tv.get_children())
+                cur = [i for i in kids if tv.item(i, "values")[0] == old]
+                k = kids.index(cur[0]) + move if cur else -1
+                if 0 <= k < len(kids):
+                    tv.selection_set(kids[k])
+                    tv.see(kids[k])
+                    self.after(10, lambda: self._t3_edit_name(kids[k]))
+                    return "break"
+            tv.focus_set()
+            return "break"
+        ent.bind("<Return>", lambda e: done(move=1))
+        ent.bind("<KP_Enter>", lambda e: done(move=1))
+        ent.bind("<Tab>", lambda e: done(move=1))
+        ent.bind("<Down>", lambda e: done(move=1))
+        ent.bind("<Up>", lambda e: done(move=-1))
         ent.bind("<Escape>", lambda _e: done(keep=False))
-        ent.bind("<FocusOut>", done)
+        ent.bind("<FocusOut>", lambda e: done())
+
+    # ---- From → To rules
+    def _t3_rules_paint(self):
+        lb = self.lb_rn_rules
+        lb.delete(0, "end")
+        for a_, b_ in self.t3_rn_rules:
+            lb.insert("end", "  %s   →   %s" % (a_, b_ if b_ else "(remove)"))
+        if not self.t3_rn_rules:
+            lb.insert("end", "  no rules - e.g.  From  Ammar-0   To  Ammar-0%")
+
+    def _t3_rule_add(self):
+        a_, b_ = self.v_rn_from.get(), self.v_rn_to.get()
+        if not a_:
+            return
+        if set(b_) & RN_BAD_CHARS:
+            messagebox.showwarning(APP_NAME, "A material name cannot contain  < > / \\ \" : ; ? * | , = `")
+            return
+        self.t3_rn_rules = [r for r in self.t3_rn_rules if r[0] != a_] + [(a_, b_)]
+        self.v_rn_from.set("")
+        self.v_rn_to.set("")
+        self.cfg["mat_from_to"] = [list(r) for r in self.t3_rn_rules]
+        self._t3_rules_paint()
+        self._t3_split_refresh()
+        self._log("From → To: '%s' → '%s'" % (a_, b_), "info")
+
+    def _t3_rule_del(self):
+        sel = self.lb_rn_rules.curselection()
+        if not sel or not self.t3_rn_rules:
+            return
+        del self.t3_rn_rules[sel[0]]
+        self.cfg["mat_from_to"] = [list(r) for r in self.t3_rn_rules]
+        self._t3_rules_paint()
+        self._t3_split_refresh()
 
     def _t3_pick_color(self):
         from tkinter import colorchooser
@@ -15953,7 +19591,8 @@ class App(tk.Tk):
             self._t3_off = ({k for k, v in state["lay"].items() if not v}, {k for k, v in state["mat"].items() if not v})
             dlg.destroy()
             self._t3_compute(first=False)
-        ttk.Button(foot, text="✓  Apply & update the Excel", style="Accent.TButton", command=apply).pack(side="right")
+        ttk.Button(foot, text="✓  Apply" + ("  & update the Excel" if getattr(self, "_t3_path", None) else ""),
+                   style="Accent.TButton", command=apply).pack(side="right")
         ttk.Button(foot, text="Cancel", command=dlg.destroy).pack(side="right", padx=8)
         dlg.grab_set()
 
@@ -16016,21 +19655,28 @@ class App(tk.Tk):
                       n_m - len(off_m & {r["material"] or "(none)" for r in raw}), n_m, len(rows), len(raw))))
         self.btn_t3_sel.configure(state="normal")
         ft = facade_takeoff(rows, self._t3_subs(), rules)
+        ft["missing"], ft["left_out"] = number_gaps(raw, rows)   # over everything read, not only the selection
         self._t3_views = facade_views(ft)
         self._t3_ft = ft
         kept = {id(r) for r in rows}
         self.t3_preview.set_rows(ft["rows"], [r for r in raw if id(r) not in kept])
         self._t3_show_view()
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        if first or not getattr(self, "_t3_path", None):
+        if first:
+            self._t3_path = None                         # a new read: nothing exported yet
+        export_now = (first and self.v_t3_auto.get()) or (not first and getattr(self, "_t3_path", None))
+        if not export_now:
+            path = None
+        elif first or not getattr(self, "_t3_path", None):
             fixed = self.v_fr_out.get().strip()
             if fixed and (os.path.isdir(fixed) or not fixed.lower().endswith((".xlsx", ".xlsm"))):
                 fixed = os.path.join(fixed, "Facade_Takeoff_%s.xlsx" % ts)
             target = fixed or os.path.join(out_dir or "", "Facade_Takeoff_%s.xlsx" % ts)
         else:
             fixed, target = self._t3_path, self._t3_path
-        path = self._t3_write_excel(target, quiet=True) if rows else None
-        if not path and fixed and rows:                  # chosen file open in Excel → a dated copy next to it
+        if export_now:
+            path = self._t3_write_excel(target, quiet=True) if rows else None
+        if export_now and not path and fixed and rows:   # chosen file open in Excel → a dated copy next to it
             alt = os.path.splitext(fixed)[0] + "_%s.xlsx" % ts
             self._log("The output file is in use - writing %s instead" % os.path.basename(alt), "warn")
             path = self._t3_write_excel(alt, quiet=True)
@@ -16040,12 +19686,18 @@ class App(tk.Tk):
         except (AttributeError, tk.TclError):
             pass
         net = sum(x["net"] for x in ft["rows"])
+        try:
+            self.btn_t3_xlsx.configure(style="Accent.TButton")
+        except (AttributeError, tk.TclError):
+            pass
         if not first:
-            txt = "%d regions in the Excel  ·  net %s m²%s" % (len(ft["rows"]), fmt_num(net),
-                                                                ("  ·  " + os.path.basename(path)) if path else "")
+            txt = "%d regions selected  ·  net %s m²%s" % (len(ft["rows"]), fmt_num(net),
+                                                           ("  ·  " + os.path.basename(path)) if path else
+                                                           "  ·  not exported yet")
             I.configure(text=txt)
-            self._log("Selection applied: " + txt, "ok" if path else "warn")
-            self._status("Excel updated - %s" % (os.path.basename(path) if path else "not written"))
+            self._log("Selection applied: " + txt, "ok")
+            self._status(("Excel updated - %s" % os.path.basename(path)) if path else
+                         "Selection applied - press 📊 Export Excel when ready")
             return
         nonum = sum(1 for w in ft["walls"] if str(w["number"]).startswith("(none)"))
         srcs = {}
@@ -16073,8 +19725,11 @@ class App(tk.Tk):
             self._log("%d wall region(s) have no hyperlink number - run ZLABEL on them (they are listed as "
                       "'(none) <handle>')" % nonum, "warn")
         for d_, gaps in ft.get("missing", {}).items():
-            self._log("%s: hyperlink numbers not found - %s  (%d numbers)" % (d_, num_ranges(gaps), len(gaps)),
-                      "warn")
+            self._log("%s: hyperlink numbers on no region at all (never labelled?) - %s  (%d numbers)" % (
+                d_, num_ranges(gaps), len(gaps)), "warn")
+        for d_, ns in ft.get("left_out", {}).items():
+            self._log("%s: numbers left out by the layer / material selection - %s  (%d numbers)" % (
+                d_, num_ranges(ns), len(ns)), "info")
         orph = sum(1 for g in ft.get("groups", []) if not g["wall"])
         if orph:
             self._log("%d number(s) have openings / borders but no wall region - see the Note column in "
@@ -16097,6 +19752,12 @@ class App(tk.Tk):
         if unm:
             head += ("\n⚠ %d regions have NO AREA - their geometry could not be read from the converted file.\n"
                      "   Open the drawing in AutoCAD and press 🔄 Refresh / Scan current CAD." % unm)
+        self._t3_head = head
+        if not export_now:                               # step ②: the user chooses, then exports
+            I.configure(text=txt + "  ·  not exported yet")
+            self._status("Regions read - choose layers / materials (②), then press 📊 Export Excel (③)")
+            self._log("Not exported yet: tick layers / materials with 🎯 Select…, then 📊 Export Excel", "info")
+            return
         if path:
             if self.v_open.get():
                 self._open_path(path)
@@ -16108,6 +19769,66 @@ class App(tk.Tk):
             messagebox.showwarning(APP_NAME, head + "\n\n✕ The Excel file could not be written:\n" +
                                    getattr(self, "_t3_xlsx_err", "") +
                                    "\n\nPress 📊 Export Excel… to save it (you can pick another folder).")
+
+    def _t3_delim_changed(self):
+        d = (self.v_t3_delim.get() or "@").strip() or "@"
+        if d != self.v_t3_delim.get():
+            self.v_t3_delim.set(d)
+        if d == globals().get("SPLIT_DELIM"):
+            return
+        globals()["SPLIT_DELIM"] = d
+        self._save_cfg()
+        self._log("Share delimiter: %s" % d, "info")
+        try:
+            self._t3_split_refresh()
+        except Exception:
+            pass
+        if getattr(self, "_t3_raw", None):              # the shares change: recompute the takeoff
+            self._t3_compute(first=False)
+
+    def _t3_export(self):
+        """③ Export: the regions kept by the selection → the Excel file of 'Excel file' (or Save As when blank)."""
+        ft = getattr(self, "_t3_ft", None)
+        if not ft:
+            messagebox.showinfo(APP_NAME, "Read the regions first (① Refresh / Scan current CAD).")
+            return None
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        fixed = self.v_fr_out.get().strip()
+        if fixed and (os.path.isdir(fixed) or not fixed.lower().endswith((".xlsx", ".xlsm"))):
+            fixed = os.path.join(fixed, "Facade_Takeoff_%s.xlsx" % ts)
+        if not fixed:
+            return self._t3_after_export(self._t3_write_excel(None, quiet=True))
+        path = self._t3_write_excel(fixed, quiet=True)
+        if not path:                                     # chosen file open in Excel → a dated copy next to it
+            alt = os.path.splitext(fixed)[0] + "_%s.xlsx" % ts
+            self._log("The output file is in use - writing %s instead" % os.path.basename(alt), "warn")
+            path = self._t3_write_excel(alt, quiet=True)
+        return self._t3_after_export(path)
+
+    def _t3_after_export(self, path):
+        T, I = self.tool_tables["area3d"]
+        if not path:
+            if getattr(self, "_t3_xlsx_err", ""):
+                messagebox.showerror(APP_NAME, "The Excel file could not be written:\n\n%s" % self._t3_xlsx_err)
+            return None
+        self._t3_path = path
+        ft = self._t3_ft
+        net = sum(x["net"] for x in ft["rows"])
+        I.configure(text="%d regions  ·  net %s m²  ·  %s" % (len(ft["rows"]), fmt_num(net), os.path.basename(path)))
+        self._status("Facade takeoff saved - %s" % os.path.basename(path))
+        warn = "\n".join(l for l in getattr(self, "_t3_head", "").splitlines() if l.lstrip().startswith(("⚠", "   ")))
+        off_l, off_m = getattr(self, "_t3_off", (set(), set()))
+        head = ("✓ Facade takeoff exported\n\n%d regions - one Excel line each\n%d wall regions  ·  %d openings / "
+                "borders\nnet %s m²  ·  %d subcontractors%s%s" % (
+                    len(ft["rows"]), len(ft["rows"]) - len(ft["ob"]), len(ft["ob"]), fmt_num(net),
+                    len(ft["summary"]), ("\nSelection: %d layer(s) / %d material(s) left out" % (len(off_l), len(off_m)))
+                    if (off_l or off_m) else "", ("\n" + warn) if warn else ""))
+        if self.v_open.get():
+            self._open_path(path)
+            messagebox.showinfo(APP_NAME, head + "\n\nExcel (opening now):\n" + path)
+        elif messagebox.askyesno(APP_NAME, head + "\n\nExcel saved:\n" + path + "\n\nOpen it now?"):
+            self._open_path(path)
+        return path
 
     def _t3_write_excel(self, path=None, quiet=False):
         """Facade takeoff workbook - automatic after the takeoff, or 📊 Export Excel… (Save As)."""
@@ -16881,7 +20602,7 @@ class App(tk.Tk):
                    getattr(self, "btn_rn_quick", None), getattr(self, "btn_fp", None),
                    getattr(self, "btn_t3_rdim", None), getattr(self, "btn_t3_cad", None),
                    getattr(self, "btn_t3_zsurf", None), getattr(self, "btn_t3_zsnum", None),
-                   getattr(self, "btn_t3_dx", None)):
+                   getattr(self, "btn_t3_dx", None), getattr(self, "btn_strip", None)):
             if b_ is not None:
                 b_.configure(state=st)
 
@@ -16995,6 +20716,11 @@ class App(tk.Tk):
         self.btn_run.configure(state="disabled")
         self._props_total = len(subset)
         self._props_done = 0
+        try:
+            self._props_pct_idle = str(self.lbl_pct.cget("text"))   # restored when the value lists are read
+        except tk.TclError:
+            self._props_pct_idle = None
+        self._pb_set(0, "Values 0 / %d" % len(subset))
         self._log("Reading property values from %d drawings…" % len(subset), "head")
 
         nw = max(1, int(self.v_workers.get()))
@@ -17026,7 +20752,8 @@ class App(tk.Tk):
         self.lbl_props.configure(text="Read %d / %d drawings  ·  %d layers  ·  %d materials  ·  %d blocks  ·  %d colors" % (
             self._props_done, self._props_total, len(pv.get("Layer", {})), len(pv.get("Material", {})),
             len(pv.get("Block Name", {})), len(pv.get("Color", {}))))
-        self._pb_set(100.0 * self._props_done / max(1, self._props_total))
+        self._pb_set(100.0 * self._props_done / max(1, self._props_total),
+                     "Values %d / %d" % (self._props_done, self._props_total))
         self._prop_changed(keep=True)
 
     def _on_props_done(self, _payload):
@@ -17038,6 +20765,9 @@ class App(tk.Tk):
         self._log("Value lists ready - %d layers, %d materials, %d blocks" % (
             len(pv.get("Layer", {})), len(pv.get("Material", {})), len(pv.get("Block Name", {}))), "ok")
         self._status("Value lists ready")
+        # a background read: the bar and counter go back to the idle state (not "full bar · 0 / 3 · 0%")
+        self.after(1800, lambda: (not self.running and not self.prop_scanning) and
+                   self._pb_set(0, getattr(self, "_props_pct_idle", None) or "0 / %d  ·  0%%" % len(self.files)))
         if self._props_pending:
             self._props_pending = False
             self.after(200, self._auto_props)

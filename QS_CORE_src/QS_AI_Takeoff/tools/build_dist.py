@@ -105,9 +105,16 @@ def build(version: str, with_python: bool, with_wheels: bool) -> str:
     app = os.path.join(out, "app")
     os.makedirs(app)
     shutil.copy2(V6, os.path.join(app, "DWG_Measure_Extractor_V6.py"))
-    ffe = os.path.join(os.path.dirname(V6), "qs_ffe_takeoff.py")      # PDF Tools > FF&E take-off engine
-    if os.path.isfile(ffe):
-        shutil.copy2(ffe, os.path.join(app, "qs_ffe_takeoff.py"))
+    for side in ("qs_ffe_takeoff.py",                                # PDF Tools > FF&E take-off engine
+                 "qs_quality.py",                                    # v8.7 floors / zones / units check
+                 "qs_spotter.py"):                                   # v8.7 Spotter take-off review
+        src_ = os.path.join(os.path.dirname(V6), side)
+        if os.path.isfile(src_):
+            shutil.copy2(src_, os.path.join(app, side))
+    nav = os.path.join(os.path.dirname(V6), "navisworks_addins")         # Navisworks Tools add-ins (source)
+    if os.path.isdir(nav):
+        shutil.copytree(nav, os.path.join(app, "navisworks_addins"),
+                        ignore=shutil.ignore_patterns("bin", "install_log.txt"))
     n = copy_qs(os.path.join(app, "QS_AI_Takeoff"))
     sanitize_config(os.path.join(app, "QS_AI_Takeoff"))
     shutil.copy2(os.path.join(QS, "requirements-runtime.txt"), app)

@@ -186,11 +186,12 @@ def _same_line(b, refs, tol):
 
 
 def find_bridges(segs, unit_to_m, max_gap_m=3.0, side_gap_m=1.2, snap_m=0.05, tol_m=0.01, cap_max_m=0.6,
-                 removed=(), manual=()):
+                 removed=(), manual=(), source=None):
     """All closing lines for the given wall segments, as dicts {x1,y1,x2,y2,kind}.
 
     kind: opening (collinear wall faces across a door / window), side (wall end -> wall beside the
     opening), snap (tiny drafting gap), manual (drawn by the user). Removed lines are dropped.
+    source[i] False: segment i (opening-layer line) is a target only - no closing line starts at its ends.
     """
     u = float(unit_to_m or 0.001)
     gap, side, snap, tol, capm = max_gap_m / u, side_gap_m / u, snap_m / u, tol_m / u, cap_max_m / u
@@ -199,6 +200,9 @@ def find_bridges(segs, unit_to_m, max_gap_m=3.0, side_gap_m=1.2, snap_m=0.05, to
         tree = STRtree([LineString([(a, b), (c, d)]) for a, b, c, d in segs])
         dangling, wall_end, touch, E, U = _end_classes(segs, tree, tol, capm)
         open_end = [d or w for d, w in zip(dangling, wall_end)]
+        if source is not None:
+            open_end = [o and bool(source[e // 2]) for e, o in enumerate(open_end)]
+            dangling = [d and bool(source[e // 2]) for e, d in enumerate(dangling)]
         done = set()
         for x1, y1, x2, y2, e1, e2 in _bridges(segs, gap, tol, use=open_end):
             out.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "kind": "opening"})
@@ -223,32 +227,45 @@ def find_bridges(segs, unit_to_m, max_gap_m=3.0, side_gap_m=1.2, snap_m=0.05, to
 
 def detect_rooms(lines, layers, unit_to_m, max_gap_m=3.0, min_area_m2=1.5, min_width_m=0.45,
                  tol_m=0.01, solid_layers=("*COL*",), side_gap_m=1.2, snap_m=0.05, cap_max_m=0.6,
-                 removed=(), manual=(), hidden=(), fill_notch_m=0.0):
+                 removed=(), manual=(), hidden=(), fill_notch_m=0.0, opening_layers=()):
     """Rooms from the boundary lines.  hidden = drawing lines the user removed in the preview (ignored
     for rooms only - the drawing is not changed); fill_notch_m > 0 straightens column / wall projections
-    narrower than twice this value (the room then runs straight past them)."""
+    narrower than twice this value (the room then runs straight past them).
+
+    opening_layers: door / window / frame layers (Revit exports put doors on the detail layer). Their
+    straight lines close openings, but they are secondary: curved pieces (door swings, sanitary fittings)
+    are skipped and no closing line starts from them, so a door leaf never splits a room."""
     u = float(unit_to_m or 0.001)
     tol, minw = tol_m / u, min_width_m / u
     gap = max_gap_m / u
     segs, lays = [], []
     hid = _HiddenIndex(hidden, max(tol * 5, 0.02 / u))
+    src = []
+    opl = [p for p in opening_layers or () if str(p).strip()]
+    leaf = _door_leaf_test(lines, opl, tol) if opl else (lambda _l: False)
     for ln in lines:
-        if ln.get("chord") or not match_layer(ln.get("layer"), layers):
+        if ln.get("chord"):
             continue                       # chord of a curved polyline: the true arc pieces are used
+        lay = ln.get("layer")
+        main = match_layer(lay, layers)
+        if not main and not (opl and not ln.get("arc") and match_layer(lay, opl) and not leaf(ln)):
+            continue
         s = (float(ln["x1"]), float(ln["y1"]), float(ln["x2"]), float(ln["y2"]))
         if math.hypot(s[2] - s[0], s[3] - s[1]) > tol and not hid.has(s):
             segs.append(s)
-            lays.append(ln.get("layer") or "")
+            lays.append(lay or "")
+            src.append(main)
     info_hidden = hid.used
     info = dict(lines=len(segs), bridges=0, voids=0, narrow=0, small=0, solid=0, rooms=0, bridge_lines=[],
                 hidden=info_hidden)
     if not segs and not manual:
         return [], info
-    blines = find_bridges(segs, u, max_gap_m, side_gap_m, snap_m, tol_m, cap_max_m, removed, manual)
+    blines = find_bridges(segs, u, max_gap_m, side_gap_m, snap_m, tol_m, cap_max_m, removed, manual,
+                          source=src if opl else None)
     info["bridge_lines"] = blines
     info["bridges"] = len(blines)
     br = [(b["x1"], b["y1"], b["x2"], b["y2"]) for b in blines]
-    found = _faces(segs, lays, br, tol, u, min_area_m2, minw, solid_layers, info)
+    found = _faces(segs, lays, br, tol, u, min_area_m2, minw, solid_layers, info, src if opl else None)
     if fill_notch_m and fill_notch_m > 0:
         d = fill_notch_m / u
         found = [_straighten(p, d) for p in found]
@@ -258,6 +275,40 @@ def detect_rooms(lines, layers, unit_to_m, max_gap_m=3.0, min_area_m2=1.5, min_w
              for i, p in enumerate(found, 1)]
     info["rooms"] = len(rooms)
     return rooms, info
+
+
+def _door_leaf_test(lines, opl, tol):
+    """-> f(line): True for a door leaf drawn open - a straight opening-layer line with an end that meets a
+    curved piece (its swing) and nothing else. A threshold / frame line also meets the swing, but at a wall
+    end, so it is kept and closes the opening. Leaves are dropped: drawn open they would split the room."""
+    cell = max(tol * 2, 1e-9)
+    arc_ends, line_ends = {}, {}
+
+    def key(x, y):
+        return int(math.floor(float(x) / cell)), int(math.floor(float(y) / cell))
+    for k, ln in enumerate(lines):
+        if ln.get("chord"):
+            continue
+        tgt = arc_ends if ln.get("arc") else line_ends
+        if ln.get("arc") and not match_layer(ln.get("layer"), opl):
+            continue
+        for x, y in ((ln["x1"], ln["y1"]), (ln["x2"], ln["y2"])):
+            tgt.setdefault(key(x, y), []).append(k)
+    if not arc_ends:
+        return lambda _l: False
+
+    def hits(grid, x, y):
+        kx, ky = key(x, y)
+        return [k for dx in (-1, 0, 1) for dy in (-1, 0, 1) for k in grid.get((kx + dx, ky + dy), ())]
+    ident = {id(ln): k for k, ln in enumerate(lines)}
+
+    def leaf(ln):
+        me = ident.get(id(ln))
+        for x, y in ((ln["x1"], ln["y1"]), (ln["x2"], ln["y2"])):
+            if hits(arc_ends, x, y) and not [k for k in hits(line_ends, x, y) if k != me]:
+                return True
+        return False
+    return leaf
 
 
 class _HiddenIndex:
@@ -310,7 +361,7 @@ def _stretch(x1, y1, x2, y2, d):
     return x1 - ux, y1 - uy, x2 + ux, y2 + uy
 
 
-def _faces(segs, lays, br, tol, u, min_area_m2, minw, solid_layers, info):
+def _faces(segs, lays, br, tol, u, min_area_m2, minw, solid_layers, info, src=None):
     """Closed faces of the line network (walls + closing lines) that qualify as rooms.
 
     The lines are noded on a fine precision grid and polygonised (exact wall faces, fast on big
@@ -347,10 +398,23 @@ def _faces(segs, lays, br, tol, u, min_area_m2, minw, solid_layers, info):
     sl_pats = [p.strip() for p in solid_layers if str(p).strip()]
     ltree = STRtree(base) if base else None
     found = []
+    info.setdefault("detail", 0)
+
+    def only_secondary(ring):
+        near = ltree.query(ring.buffer(tol * 2), predicate="intersects") if ltree is not None else []
+        return len(near) > 0 and not any(src[k] for k in near.tolist())
+
     for f, a in zip(faces, area.tolist()):
         if a < min_area_m2:
             info["small"] += 1
             continue
+        if src is not None:
+            if only_secondary(f.exterior):              # outlined by door / window / detail lines only:
+                info["detail"] += 1                     # furniture, a fitting, a window frame - not a room
+                continue
+            keep = [h for h in f.interiors if not only_secondary(h)]
+            if len(keep) != len(f.interiors):           # furniture islands do not take floor area
+                f = Polygon(f.exterior, keep)
         if sl_pats and ltree is not None:
             near = ltree.query(f.exterior.buffer(tol * 2), predicate="intersects")
             if len(near) and all(match_layer(lays[k], sl_pats) for k in near.tolist()):

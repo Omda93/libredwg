@@ -49,7 +49,8 @@ def _swatch(master, var):
 def ask_draw_options(parent, defaults=None, title="Draw room boundaries", rooms=None, action="Draw"):
     """-> dict(layer, layer_mode, prefix, aci, width_mm, material, number, start, order, replace, scope) or None."""
     d = {"layer": "QS-FLOOR", "layer_mode": "single", "prefix": "QS-ROOM-", "aci": 3, "width_mm": 20.0,
-         "material": True, "number": True, "start": 1, "order": "rows", "replace": False, "scope": "included"}
+         "material": True, "number": True, "start": 1, "order": "rows", "replace": False, "scope": "included",
+         "number_text": True, "text_mm": 250.0}
     d.update({k: v for k, v in (defaults or {}).items() if k in d})
     rooms = list(rooms or [])
     dlg = Dialog(parent, title, "Room outlines are drawn as closed polylines. Choose the layer they go on, their "
@@ -59,7 +60,8 @@ def ask_draw_options(parent, defaults=None, title="Draw room boundaries", rooms=
          "w": tk.StringVar(value=f'{float(d["width_mm"]):g}'), "mat": tk.BooleanVar(value=bool(d["material"])),
          "num": tk.BooleanVar(value=bool(d["number"])), "start": tk.StringVar(value=str(d["start"])),
          "order": tk.StringVar(value=ORDERS.get(d["order"], ORDERS["rows"])),
-         "rep": tk.BooleanVar(value=bool(d["replace"])), "scope": tk.StringVar(value=d["scope"])}
+         "rep": tk.BooleanVar(value=bool(d["replace"])), "scope": tk.StringVar(value=d["scope"]),
+         "ntxt": tk.BooleanVar(value=bool(d["number_text"])), "th": tk.StringVar(value=f'{float(d["text_mm"]):g}')}
     b = dlg.body
 
     # ---- 1 layer
@@ -105,8 +107,15 @@ def ask_draw_options(parent, defaults=None, title="Draw room boundaries", rooms=
     ttk.Label(s3, text="Order").grid(row=2, column=2, sticky="e", padx=(12, 4), pady=(4, 0))
     cb_order = ttk.Combobox(s3, textvariable=v["order"], values=list(ORDERS.values()), state="readonly", width=26)
     cb_order.grid(row=2, column=3, sticky="w", pady=(4, 0))
+    cb_txt = ttk.Checkbutton(s3, text="Also print the number as text inside each room", variable=v["ntxt"])
+    cb_txt.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+    Tooltip(cb_txt, "A TEXT with the room number at the middle of each room polyline, on the same layer - "
+                    "Move to layer and Number rooms keep it in step with the Thickness.")
+    ttk.Label(s3, text="Text height (mm)").grid(row=3, column=2, sticky="e", padx=(12, 4), pady=(4, 0))
+    e_th = ttk.Combobox(s3, textvariable=v["th"], values=["100", "150", "200", "250", "300", "400", "500"], width=8)
+    e_th.grid(row=3, column=3, sticky="w", pady=(4, 0))
     num_prev = ttk.Label(s3, text="", style="Sub.TLabel", wraplength=470, justify="left")
-    num_prev.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+    num_prev.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
     s3.columnconfigure(0, minsize=110)
 
     # ---- 4 scope
@@ -124,8 +133,9 @@ def ask_draw_options(parent, defaults=None, title="Draw room boundaries", rooms=
         per = v["mode"].get() == "per_room"
         e_pre.state(["!disabled"] if per else ["disabled"])
         on = v["num"].get()
-        for w in (e_start, cb_order):
+        for w in (e_start, cb_order, cb_txt):
             w.state(["!disabled"] if on else ["disabled"])
+        e_th.state(["!disabled"] if on and v["ntxt"].get() else ["disabled"])
         if on:
             cb_order.state(["readonly"])
         sample = rooms[:60]
@@ -167,6 +177,9 @@ def ask_draw_options(parent, defaults=None, title="Draw room boundaries", rooms=
             if w < 0:
                 raise ValueError("Width must be 0 or more.")
             start = int(v["start"].get() or 0)
+            th = float(v["th"].get() or 0)
+            if v["num"].get() and v["ntxt"].get() and th <= 0:
+                raise ValueError("The text height must be more than 0 mm.")
         except ValueError as e:
             msg = str(e) if "invalid literal" not in str(e) and "could not convert" not in str(e) \
                 else "Width and start number must be numbers."
@@ -174,7 +187,7 @@ def ask_draw_options(parent, defaults=None, title="Draw room boundaries", rooms=
             return
         res.update(layer=name, layer_mode=v["mode"].get(), prefix=v["prefix"].get(), aci=aci, width_mm=w,
                    material=v["mat"].get(), number=v["num"].get(), start=start, order=order_key(),
-                   replace=v["rep"].get(), scope=v["scope"].get())
+                   replace=v["rep"].get(), scope=v["scope"].get(), number_text=v["ntxt"].get(), text_mm=th)
         dlg.destroy()
 
     dlg.buttons(f"{action}", ok)

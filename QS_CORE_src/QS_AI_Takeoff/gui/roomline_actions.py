@@ -69,18 +69,21 @@ class RoomActions:
             except Exception:  # noqa: BLE001
                 pass
             nums = [m["number"] for m in made if m["number"] is not None]
+            ntxt = sum(1 for m in made if m.get("kind") == "text")
             lay_txt = f"layer '{layers[0]}'" if len(layers) == 1 else f"{len(layers)} layers ({layers[0]} …)"
-            msg = (f"Drew {len(made)} closed polylines for {len(rooms)} rooms on {lay_txt}.\n"
+            msg = (f"Drew {len(made) - ntxt} closed polylines for {len(rooms)} rooms on {lay_txt}.\n"
                    f"Total area {area:,.2f} m²."
                    + (f"\nRoom numbers {min(nums)}-{max(nums)} are in the polyline Thickness "
                       "(DATAEXTRACTION column 'Thickness')." if nums else "")
+                   + (f"\n{ntxt} number texts are printed inside the rooms." if ntxt else "")
                    + "\n\nPut these polylines on a layer you name now?")
             if messagebox.askyesno("Room boundaries", msg, parent=self):
                 self.move_last_to_layer()
 
         if not self.state.run_bg(lambda: cad.draw_com(rooms, opts["layer"], opts["aci"], opts["width_mm"], u,
                                                       opts["material"], opts["replace"], opts["layer_mode"],
-                                                      opts["prefix"], opts["number"], opts["start"], opts["order"]),
+                                                      opts["prefix"], opts["number"], opts["start"], opts["order"],
+                                                      opts.get("number_text", False), opts.get("text_mm", 250.0)),
                                  done, "draw rooms in AutoCAD"):
             messagebox.showinfo("Room boundaries", "Another task is still running - try again in a moment.",
                                 parent=self)
@@ -133,6 +136,7 @@ class RoomActions:
             return
         nums = numbering(rooms, opts["start"], opts["order"])
         todo = {m["handle"]: nums[id(m["room"])] for m in made}
+        texts = [m["handle"] for m in made if m.get("kind") == "text"]
 
         def done(n, err):
             if err:
@@ -146,7 +150,7 @@ class RoomActions:
             messagebox.showinfo("Room boundaries", f"{n} polylines numbered {min(nums.values())}-"
                                 f"{max(nums.values())} (Thickness).", parent=self)
 
-        if not self.state.run_bg(lambda: cad.set_numbers(todo), done, "number rooms in AutoCAD"):
+        if not self.state.run_bg(lambda: cad.set_numbers(todo, texts), done, "number rooms in AutoCAD"):
             messagebox.showinfo("Room boundaries", "Another task is still running - try again in a moment.",
                                 parent=self)
 
@@ -181,7 +185,8 @@ class RoomActions:
                                self.state.project.rules.get("unit_to_m", 0.001),
                                self.state.project.rules.get("insunits_expected"), opts["material"],
                                opts.get("layer_mode", "single"), opts.get("prefix", ""), opts.get("number", False),
-                               opts.get("start", 1), opts.get("order", "table"))
+                               opts.get("start", 1), opts.get("order", "table"), opts.get("number_text", False),
+                               opts.get("text_mm", 250.0))
         self._remember(steps)
         self._log("ROOMS_DXF", p)
         messagebox.showinfo("Room boundaries", f"Saved {len(rooms)} rooms to\n{p}\n\n"
