@@ -19,7 +19,11 @@ import os
 import re
 import zipfile
 
-from xml.sax.saxutils import escape
+
+def escape(v):
+    """XML text escaping (same output as xml.sax.saxutils.escape - kept local so the existing QS_CORE.exe
+    can run this file from app\\ without a rebuild)."""
+    return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 _ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
