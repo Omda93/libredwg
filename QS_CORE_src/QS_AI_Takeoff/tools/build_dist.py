@@ -107,7 +107,9 @@ def build(version: str, with_python: bool, with_wheels: bool) -> str:
     shutil.copy2(V6, os.path.join(app, "DWG_Measure_Extractor_V6.py"))
     for side in ("qs_ffe_takeoff.py",                                # PDF Tools > FF&E take-off engine
                  "qs_quality.py",                                    # v8.7 floors / zones / units check
-                 "qs_spotter.py"):                                   # v8.7 Spotter take-off review
+                 "qs_spotter.py",                                    # v8.7 Spotter take-off review
+                 "qs_runsafe.py",                                    # v9.0 memory-aware runs, results cache
+                 "qs_xlsx_fast.py"):                                 # v9.0 fast Data Extraction rows
         src_ = os.path.join(os.path.dirname(V6), side)
         if os.path.isfile(src_):
             shutil.copy2(src_, os.path.join(app, side))

@@ -30,7 +30,8 @@ V6_SRC = os.path.join(APP_DIR, "V6 ----dwg_measure_extractor.py")
 V6_DST = "dwg_measure_extractor_v6.py"
 PKG = "DWG_QS_Tools_src"
 
-SIDE_MODULES = ["qs_ffe_takeoff.py", "qs_quality.py", "qs_spotter.py", "QS_CORE.pyw"]
+SIDE_MODULES = ["qs_ffe_takeoff.py", "qs_quality.py", "qs_spotter.py", "qs_runsafe.py", "qs_xlsx_fast.py",
+                "QS_CORE.pyw"]
 TOP_FILES = ["main.py", "README.md", "requirements.txt", "requirements-runtime.txt", "Start_QS_Takeoff.bat"]
 CODE_PKGS = ["engine", "services", "gui", "reports"]
 CONFIG_FILES = ["project_rules.json", "layer_mapping.json", "ui.json", "qs_core.ico", "qs_track_core.mp3"]

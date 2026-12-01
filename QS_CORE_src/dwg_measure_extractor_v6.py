@@ -56,6 +56,17 @@ except Exception:  # pragma: no cover
     QQ = None
 
 try:
+    import qs_runsafe as RS          # v9.0: memory-aware runs, crash isolation, results cache (next to this file)
+except Exception:  # pragma: no cover
+    RS = None
+
+try:
+    import qs_xlsx_fast as XF        # v9.0: Data Extraction rows written ~8x faster than openpyxl (next to this file)
+except Exception:  # pragma: no cover
+    XF = None
+FAST_XLSX_ROWS = 5000                # below this openpyxl is fast enough
+
+try:
     from qs_strip_page import StripPageMixin     # v8.9: 2D Takeoff › Strip Take-off (qs_strip_*.py next to this file)
 except Exception as _strip_ex:  # pragma: no cover
     _STRIP_ERR = str(_strip_ex)
@@ -126,7 +137,7 @@ APP_TAGLINE = "THE ALL-IN-ONE QS PLATFORM"
 APP_MOTTO = "ONE TOOLSET. ONE WORKFLOW."
 APP_PILLARS = "Takeoff  •  BOQ  •  Automation  •  AI"
 MUSIC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "QS_AI_Takeoff", "config", "qs_track_core.mp3")
-APP_VERSION = "8.9"            # shown in the window title and the footer - bump it with every shared build
+APP_VERSION = "9.0"            # shown in the window title and the footer - bump it with every shared build
 SIGNATURE = "@MEmad"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".dwg_measure_extractor.json")
 CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
@@ -135,11 +146,14 @@ CACHE_MAX_BYTES = 8 * 1024 ** 3
 
 
 def cache_size(path=CACHE_DIR):
+    """Bytes in the cache folder, sub-folders included (v9.0: saved results live in <cache>/results)."""
     total = 0
     try:
         for f in os.scandir(path):
             if f.is_file():
                 total += f.stat().st_size
+            elif f.is_dir():
+                total += cache_size(f.path)
     except OSError:
         pass
     return total
@@ -1892,6 +1906,31 @@ def process_file(path, root, s, conv, stop_event=None, doc=None, progress=None):
     return info, recs
 
 
+_XL_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def xl_text(v):
+    """Text Excel can hold: control characters (from MTEXT codes / attributes) are dropped. openpyxl raised
+    IllegalCharacterError on them and the whole workbook was lost at the end of the run."""
+    return _XL_ILLEGAL.sub("", v)
+
+
+class _NoGate:
+    """Used when qs_runsafe.py is missing next to QS CORE: only the worker count limits a run."""
+
+    def __init__(self, workers):
+        self.workers, self.running = max(1, int(workers)), set()
+
+    def can_start(self, _need):
+        return len(self.running) < self.workers
+
+    def start(self, key, _need):
+        self.running.add(key)
+
+    def finish(self, key):
+        self.running.discard(key)
+
+
 def blank_info(path, root, status, message):
     g = {k: {} for k in GROUP_PROPS}
     return dict(path=path, subfolder=rel_folder(path, root), name=os.path.basename(path), status=status,
@@ -2269,7 +2308,9 @@ def write_checks_sheet(sheet, C, keep, n_de, n_bf, lay_rows, zf, infos, records,
 #  Excel export - streamed (write-only) so very large drawing sets fit in memory.
 #  No signature in the workbook by design.
 # --------------------------------------------------------------------------
-def write_workbook(out_path, root, infos, records, s, started):
+def write_workbook(out_path, root, infos, records, s, started, fast=True):
+    """fast=True: the Data Extraction rows are written by qs_xlsx_fast (same cells, ~8x faster); if that
+    fails for any reason the whole workbook is written again the openpyxl way."""
     import warnings
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
@@ -2298,6 +2339,8 @@ def write_workbook(out_path, root, infos, records, s, started):
                                          # numeric cells reuse it instead of setting each attribute again
 
     def C(ws, v, font=None, fill=None, fmt=None, align=None, border=None):
+        if type(v) is str and not v.isprintable():
+            v = xl_text(v)
         c = WriteOnlyCell(ws, value=v)
         if not (font or fill or fmt or align or border):
             return c
@@ -2331,16 +2374,20 @@ def write_workbook(out_path, root, infos, records, s, started):
             out.append(h)
         return out
 
-    def table(ws, r0, headers, rows, fmts, tname, totals=None):
-        """Append header + rows starting at sheet row r0. Returns rows written (+ totals row)."""
+    def table(ws, r0, headers, rows, fmts, tname, totals=None, n_rows=None):
+        """Append header + rows starting at sheet row r0. Returns rows written (+ totals row).
+        n_rows: the rows are filled in after saving (qs_xlsx_fast) - only the header is written here."""
         headers = uniq_headers(headers)
         ws.append([C(ws, h, hdr_font, hdr_fill, align=center) for h in headers])
         n = 0
         for row in rows:
             ws.append([C(ws, v, fmt=fmts[j]) if (fmts[j] and isinstance(v, (int, float))
-                                                 and not isinstance(v, bool)) else v
+                                                 and not isinstance(v, bool)) else
+                       (xl_text(v) if type(v) is str and not v.isprintable() else v)
                        for j, v in enumerate(row)])
             n += 1
+        if n_rows is not None:
+            n = n_rows
         if n:
             nm = re.sub(r"[^A-Za-z0-9_]", "", tname) or "tbl"
             k = 2
@@ -2460,7 +2507,11 @@ def write_workbook(out_path, root, infos, records, s, started):
                        "note": 28}.get(k, 13))
     widths += [16] * (len(headers) - len(keep))
     ws = sheet("Data Extraction", widths, freeze="C2")
-    if records:
+    fast_fill = None
+    if records and fast and XF is not None and n_de >= FAST_XLSX_ROWS:
+        table(ws, 1, headers, (), fmts, "tblDataExtraction", n_rows=n_de)
+        fast_fill = (ws.title, [C(ws, 0, fmt=f).style_id if f else None for f in fmts], len(headers))
+    elif records:
         table(ws, 1, headers, rowgen(), fmts, "tblDataExtraction")
     else:
         ws.append([C(ws, "No objects matched the selection.", lbl_font)])
@@ -2561,6 +2612,11 @@ def write_workbook(out_path, root, infos, records, s, started):
     table(ws, 1, ["Parameter", "Value"], [(a, str(b)) for a, b in sets], [None, None], "tblSettings")
 
     wb.save(out_path)
+    if fast_fill:
+        try:
+            XF.fill_rows(out_path, fast_fill[0], 1, rowgen(), fast_fill[1], fast_fill[2], n_de)
+        except Exception:
+            return write_workbook(out_path, root, infos, records, s, started, fast=False)
 
     # ---------- optional CSV (Power BI / database friendly) ----------
     if s.get("csv") and records:
@@ -15746,7 +15802,11 @@ class App(StripPageMixin, tk.Tk):
                                                     max(1, int(self.v_workers.get()))), daemon=True).start()
 
     def _runner(self, files, s, conv, out, started, run_idx, workers):
-        """Process drawings on all CPU cores (one process per drawing), fall back to threads if needed."""
+        """Process drawings on all CPU cores (one process per drawing), fall back to threads if needed.
+        v9.0 (qs_runsafe): a drawing starts only when its estimated memory fits in what is free, largest first;
+        a worker that dies (out of memory) costs only its own drawing - the others go on in a new pool and are
+        never re-measured inside this window; finished drawings are kept in a results cache, so a stopped /
+        crashed run resumes where it stopped and a repeat run of unchanged drawings is instant."""
         infos = [None] * len(files)
         records = []
         root = s["root"]
@@ -15754,29 +15814,53 @@ class App(StripPageMixin, tk.Tk):
         self._fstage = {}
         if conv is not None:
             conv.stop = self.stop_event          # Stop ends a running DWG conversion at once
+        needs = {}
+        budget = [None]
 
-        def run_pool(make_pool, indices, use_proc):
+        def ui_log(msg, tag="info"):
+            self.q.put(("call_ui", None, lambda: self._log(msg, tag)))
+
+        def measure_need(i):
+            cp = None
+            if conv is not None and files[i].lower().endswith(".dwg"):
+                try:
+                    cp = conv._cache_path(files[i])
+                except Exception:
+                    cp = None
+            needs[i] = RS.estimate_need(files[i], cp) if RS is not None else 0
+
+        rcache, skey = None, None
+
+        def finish(i, info, recs):
+            infos[i] = info
+            records.extend(recs)
+            self.q.put(("done", i, info))
+            if rcache is not None and info.get("status") == "OK" and not info.get("cached"):
+                rcache.put(files[i], skey, info, recs)
+
+        def run_pool(make_pool, indices, use_proc, gate):
+            """Run the drawings; returns (crashed, not started). crashed = drawings whose worker process died."""
             todo = list(indices)
             pending = {}
-            broken = []
+            crashed = []
             with make_pool() as ex:
                 def submit_next():
                     while todo and not self.stop_event.is_set():
-                        i = todo.pop(0)
+                        i = next((k for k in todo if gate.can_start(needs.get(k, 0))), None)
+                        if i is None:            # the rest waits for memory to be freed
+                            return
+                        todo.remove(i)
                         if use_proc:
                             fut = ex.submit(process_file, files[i], root, s, conv)
                         else:                    # threads: live stage / object count for the file
                             fut = ex.submit(process_file, files[i], root, s, conv, self.stop_event, None,
                                             lambda st, a, b, i=i: self._fprog(i, st, a, b))
                         pending[fut] = i
+                        gate.start(i, needs.get(i, 0))
                         t_start[i] = time.time()
                         self.q.put(("start", i, None))
-                        return True
-                    return False
 
-                for _ in range(workers):
-                    if not submit_next():
-                        break
+                submit_next()
                 while pending:
                     done, _ = wait(list(pending), timeout=1.0, return_when=FIRST_COMPLETED)
                     if not done:                 # heartbeat: elapsed time of the drawings still running
@@ -15785,18 +15869,22 @@ class App(StripPageMixin, tk.Tk):
                         continue
                     for fut in done:
                         i = pending.pop(fut)
+                        gate.finish(i)
                         try:
                             info, recs = fut.result()
                         except BrokenProcessPool:
-                            broken.append(i)
+                            crashed.append(i)    # this pool takes no more work; pending ones end the same way
                             continue
+                        except MemoryError:
+                            info, recs = blank_info(files[i], root, "Failed",
+                                                    RS.oom_message(needs.get(i, 0), budget[0]) if RS else
+                                                    "Out of memory"), []
                         except Exception as e:
                             info, recs = blank_info(files[i], root, "Failed", str(e)), []
-                        infos[i] = info
-                        records.extend(recs)
-                        self.q.put(("done", i, info))
+                        finish(i, info, recs)
+                    if not crashed:
                         submit_next()
-            return broken + todo if broken else []
+            return crashed, todo
 
         if s.get("zones_file"):
             try:
@@ -15813,6 +15901,25 @@ class App(StripPageMixin, tk.Tk):
                 self.q.put(("call_ui", None, lambda: self._log(msg, "warn")))
         try:
             idx = list(run_idx)
+            if RS is not None:                   # finished before with the same settings: reuse, don't measure
+                try:
+                    rcache = RS.ResultCache(os.path.join(self.cache_dir or CACHE_DIR, "results"))
+                    skey = RS.settings_key(s, (APP_VERSION, conv.engine if conv else "", conv.exe if conv else ""))
+                except Exception:
+                    rcache = None
+                n_hit = 0
+                for i in list(idx):
+                    hit = rcache.get(files[i], skey) if rcache is not None else None
+                    if hit is None:
+                        continue
+                    info, recs = hit
+                    info["cached"] = True
+                    finish(i, info, recs)
+                    idx.remove(i)
+                    n_hit += 1
+                if n_hit:
+                    ui_log("↻ %d drawing(s) unchanged since an earlier run with the same settings - results reused "
+                           "from the cache (Clear cache to measure them again)." % n_hit, "ok")
             if conv is not None and conv.engine == ENGINES[0]:
                 need = [files[i] for i in idx if files[i].lower().endswith(".dwg") and not conv.cached(files[i])]
                 if need:
@@ -15822,22 +15929,63 @@ class App(StripPageMixin, tk.Tk):
                     conv.batch(need, workers, progress=lambda n, m: self.q.put(("convprog", n, m)),
                                stop=self.stop_event)
                     self.q.put(("status", None, "Conversion done in %.0fs - measuring…" % (time.time() - t0)))
-                else:
+                elif idx:
                     self.q.put(("status", None, "All DWGs already converted (cache) - measuring…"))
+            for i in idx:
+                measure_need(i)
+            if RS is not None and idx:
+                idx = RS.plan_order(idx, needs)  # largest first
+                gate0 = RS.MemoryGate(None, workers)
+                budget[0] = gate0.budget
+                big = max(needs[i] for i in idx)
+                fit = workers if gate0.budget is None else max(1, min(workers, int(gate0.budget // max(1, big))))
+                ui_log("Memory: %s · largest drawing needs ~%s · %d drawing(s) at a time for the largest, more "
+                       "for small ones." % (gate0.describe(), RS.fmt_gb(big), fit), "info")
+
+            def new_gate(n):
+                return RS.MemoryGate(budget[0], n) if RS is not None else _NoGate(n)
+
             left = []
-            if workers > 1 and len(files) > 1:
-                try:
-                    ctx = multiprocessing.get_context("spawn")
-                    left = run_pool(lambda: ProcessPoolExecutor(max_workers=workers, mp_context=ctx), idx, True)
-                    if left:
+            if workers > 1 and idx:              # even one drawing: a worker process keeps this window safe
+                ctx = multiprocessing.get_context("spawn")
+                left, n_work = list(idx), workers
+                while left and not self.stop_event.is_set():
+                    extra = RS.pool_kwargs(max(needs.get(i, 0) for i in left)) if RS is not None else {}
+                    try:
+                        crashed, rest = run_pool(lambda: ProcessPoolExecutor(max_workers=n_work, mp_context=ctx,
+                                                                             **extra), left, True, new_gate(n_work))
+                    except Exception:            # no process pool on this PC: the threads below do the rest
+                        left = [i for i in left if infos[i] is None]
                         self.q.put(("status", None, "Multi-core pool unavailable - continuing with threads"))
-                except Exception:
-                    left = [i for i in idx if infos[i] is None]
+                        break
+                    if not crashed:
+                        left = []
+                        break
+                    ui_log("⚠ A worker process stopped (Windows ran out of memory) while %d drawing(s) were "
+                           "running. They are measured again one at a time; the others go on with %d worker(s)."
+                           % (len(crashed), max(1, n_work // 2)), "warn")
+                    for i in crashed:            # alone in a fresh process: which drawing is really too big?
+                        if self.stop_event.is_set():
+                            break
+                        try:
+                            again, _r = run_pool(lambda: ProcessPoolExecutor(max_workers=1, mp_context=ctx,
+                                                                             **(RS.pool_kwargs(1 << 40) if RS
+                                                                                else {})),
+                                                 [i], True, new_gate(1))
+                        except Exception:
+                            again = [i]
+                        if again:
+                            msg = (RS.oom_message(needs.get(i, 0), budget[0]) if RS is not None
+                                   else "Out of memory - the worker process stopped")
+                            finish(i, blank_info(files[i], root, "Failed", msg), [])
+                            ui_log("✕ %s  -  %s" % (os.path.basename(files[i]), msg), "err")
+                    left = [i for i in rest if infos[i] is None]
+                    n_work = max(1, n_work // 2)
             else:
                 left = idx
             left = [i for i in left if infos[i] is None and not self.stop_event.is_set()]
             if left:
-                run_pool(lambda: ThreadPoolExecutor(max_workers=workers), left, False)
+                run_pool(lambda: ThreadPoolExecutor(max_workers=workers), left, False, new_gate(workers))
             for i in run_idx:
                 if infos[i] is None:
                     infos[i] = blank_info(files[i], root, "Stopped", "Not processed (stopped)")
@@ -16146,7 +16294,9 @@ class App(StripPageMixin, tk.Tk):
                     a[5] += v[5]
             extra = ("  ·  %s m³" % fmt_num(info["volume"], 3)) if info["volume"] else ""
             filt = ("  ·  %d filtered out" % info["filtered"]) if info["filtered"] else ""
-            if info["path"].lower().endswith(".dwg") and info.get("t_convert", 0) < 0.05:
+            if info.get("cached"):
+                cv_txt = "reused from the results cache"
+            elif info["path"].lower().endswith(".dwg") and info.get("t_convert", 0) < 0.05:
                 cv_txt = "converted in batch / cache"
             elif info["path"].lower().endswith(".dwg"):
                 cv_txt = "convert %.1fs" % info.get("t_convert", 0)
@@ -20668,8 +20818,8 @@ class App(StripPageMixin, tk.Tk):
         return self.cache_dir
 
     def _clear_cache(self):
-        if not messagebox.askyesno(APP_NAME, "Delete all converted drawings from the cache?\n\n"
-                                             "They will be converted again on the next run."):
+        if not messagebox.askyesno(APP_NAME, "Delete all converted drawings and saved results from the cache?\n\n"
+                                             "They will be converted and measured again on the next run."):
             return
         shutil.rmtree(self._cache(), ignore_errors=True)
         os.makedirs(self._cache(), exist_ok=True)

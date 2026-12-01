@@ -17,7 +17,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\activate
 pip install -r QS_AI_Takeoff\requirements.txt
 cd QS_AI_Takeoff
-python -m pytest tests -q          # 74 tests, no AutoCAD needed
+python -m pytest tests -q          # 124 tests, no AutoCAD needed
 python main.py                     # QS_AI_Takeoff GUI
 python ..\dwg_measure_extractor_v6.py   # V6
 ```
@@ -730,3 +730,52 @@ centre** of the drawn strip, room **name-number in the Material**, legend for **
   crash shows a message box.
 - Not bundled (optional imports): `cv2`, `scipy` (FF&E tag OCR extras). Shipped `project_rules.json` has personal paths cleared.
 - Logo: header mark top-left (`draw_logo`), title-bar/taskbar icon (`iconbitmap` -> `qs_core.ico`), exe file icon (spec).
+
+## v9.0 — Quantities run: no more out-of-memory crash, ~2x faster first run, ~6x faster repeat
+Field report: data extraction slow, memory keeps growing, "ran out of memory", then it starts from the beginning.
+Measured on a synthetic 30 MB DXF / 120,000 objects (+ two small drawings), all 82 Data Extraction columns:
+- **Cause 1 - memory.** One worker holds a whole drawing: ~16x the DXF size (490 MB for the 30 MB DXF).
+  Workers default to *CPU cores − 1* (up to 8), with no regard for drawing size → several large drawings at
+  once exhausted the RAM.
+- **Cause 2 - "starts from the beginning".** When Windows killed one worker, the process pool broke and
+  *every* drawing still running came back as `BrokenProcessPool`. `_runner` then measured all of them again,
+  at the same time, in threads **inside the QS CORE window** → the window ran out of memory too.
+- **Cause 3 - Excel.** openpyxl writes ~11 µs per cell: the 4.6 million cells of Data Extraction took ~55 s of
+  a 90 s run.
+- **Cause 4 - export lost.** A control character in a text / attribute (MTEXT codes) raised
+  `IllegalCharacterError` while writing the workbook, after every drawing had been measured.
+
+New side modules (pure Python, `tests/test_runsafe.py`, 12 tests); V6 only calls them:
+- `qs_runsafe.py`
+  - `estimate_need` = 220 MB + 20 × DXF size (the converted DXF from the cache when there is one, else DWG × 5);
+    `available_ram` (GlobalMemoryStatusEx / /proc/meminfo / psutil);
+  - `MemoryGate`: a drawing starts only when the running estimates + its own fit in
+    85 % of (free RAM − 900 MB). The largest drawing alone is always allowed. Drawings run largest first
+    (`plan_order`); small drawings fill the gaps.
+  - `pool_kwargs`: `max_tasks_per_child=1` when a drawing needs ≥ 1 GB, so each worker returns its memory to
+    Windows after one drawing (else 8). A spawned worker costs ~0.5 s.
+  - `ResultCache` (`<cache>/results/*.qsr`, 4 GB cap, oldest first): (info, records) per file path + size +
+    mtime + `settings_key` (all run settings, set-order independent, + APP_VERSION + converter). A stopped or
+    crashed run resumes where it stopped; a repeat run of unchanged drawings skips conversion and measuring.
+    Log: "↻ n drawing(s) unchanged … reused"; drawing log line says "reused from the results cache".
+    *Clear cache* deletes it too; the cache size label counts it.
+- `_runner`:
+  - every run (even one drawing) goes through a worker process when Workers > 1, so a crash never takes the
+    window down;
+  - after a `BrokenProcessPool` the drawings that were running are measured again **one at a time** in a
+    fresh single-worker process; one that crashes alone is reported *Failed - Out of memory … (estimated need,
+    free)*, and the rest continue in a new pool with half the workers;
+  - threads are used only when no process pool can be started at all (old fallback), never for a crashed
+    drawing.
+- `qs_xlsx_fast.py`: Data Extraction (≥ 5,000 rows) is written by openpyxl with its header only (table, range,
+  widths, freeze, styles as before); after `wb.save` `fill_rows` streams the rows into that sheet as
+  SpreadsheetML (numbers `%.16g` with the column's style id, inline strings, booleans, empty cells skipped).
+  If anything fails, `write_workbook(..., fast=False)` writes the whole workbook the old way.
+  Checked: every cell of every sheet (value + number format), tables and frozen panes identical to openpyxl
+  on 120,000 rows; LibreOffice opens it and the Checks sheet shows OK.
+- `xl_text`: control characters are dropped from text cells (openpyxl path and fast path).
+
+Timings (same machine): fresh run **90 s → 34-42 s**; repeat run **58 s → 9 s**; workbook **70.6 s → 8.2 s**.
+Not changed: reading a DXF (ezdxf, ~0.5 s per MB) and measuring - their results are identical.
+- `QS_CORE.spec`, `build_dist.py`, `build_source_zip.py` ship the two new modules.
+- `APP_VERSION = "9.0"`.

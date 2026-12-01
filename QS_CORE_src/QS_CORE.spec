@@ -30,7 +30,7 @@ _nums += [0] * (4 - len(_nums))
 
 # ---- the app's own modules (shipped as files in app\, not inside the exe) ------------------------------------
 TOP_FILES = ["dwg_measure_extractor_v6.py", "QS_CORE.pyw", "qs_quality.py", "qs_spotter.py", "qs_ffe_takeoff.py",
-             "qs_strip_page.py", "qs_strip_takeoff.py"]
+             "qs_strip_page.py", "qs_strip_takeoff.py", "qs_runsafe.py", "qs_xlsx_fast.py"]
 QS_PACKAGES = ["gui", "services", "engine", "reports"]
 
 
